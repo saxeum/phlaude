@@ -1,5 +1,6 @@
 /* ui.c -- the footer, the prompt, the query history, the line editor. */
 #define _GNU_SOURCE
+#include <errno.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,6 +24,9 @@
    tty, a pipe, or a terminal too short). */
 #define ST_FOOT_ROWS 3 /* the footer's own lines */
 static int g_pinned;
+static const FooterStats *g_last_fs; /* current stats, for a resize redraw */
+static int g_last_bottom = -1;       /* tx_bottom at the last layout, so a
+                                        resize can clear the rows we vacated */
 
 static void footer_text(buf *b, const FooterStats *fs); /* defined below */
 
@@ -73,6 +77,15 @@ static void draw_footer_bar(const FooterStats *fs) {
      The sequence is the terminal's own change_scroll_region, not a guessed
      one (ncurses' rule: a capability we do not have is not used). */
   cap_csr(&b, 0, st_tx_bottom() - 1);
+  /* If the reserved rows moved (a resize), the rows we vacated still hold the
+     old bar or prompt. Wipe from the higher of the two prompt rows down, before
+     writing the new bar, so nothing stale lingers in the transcript area. */
+  int now = st_tx_bottom();
+  if (g_last_bottom >= 0 && g_last_bottom != now) {
+    cap_cup(&b, (g_last_bottom < now ? g_last_bottom : now) - 1, 0);
+    cap_ed(&b);
+  }
+  g_last_bottom = now;
   int width = term_width();
   /* render the footer, then clip it line by line to the width */
   buf ft = {0};
@@ -131,8 +144,44 @@ void status_fini(void) {
 }
 
 void status_refresh(const FooterStats *fs) {
+  g_last_fs = fs;
   if (!g_pinned) return;
   draw_footer_bar(fs);
+}
+
+/* A resize moved the terminal out from under us: reassert the scroll region at
+   the new height and repaint the bar where it now belongs. Called from the
+   editor when read() is interrupted by SIGWINCH, so the bar follows a drag of
+   the window instead of stranding dead rows below it until the next Enter. */
+static void status_on_resize(void) {
+  if (!g_pinned || !g_last_fs) return;
+  /* Shrunk below the pinning threshold: there is no room for a bar and a
+     transcript. Release the scroll region (full screen again) and drop the
+     pin, so the transcript flows normally rather than into a 1-row region.
+     It will not re-pin until the next session; a bar mid-session is not worth
+     an inconsistent region. */
+  if (term_rows() < ST_FOOT_ROWS + 5) {
+    buf r = {0};
+    cap_csr(&r, 0, term_rows() - 1);
+    cap_cup(&r, term_rows() - 1, 0);
+    cap_ed(&r);
+    fflush(stdout);
+    (void)!write(1, r.p, r.n);
+    buf_free(&r);
+    g_pinned = 0;
+    return;
+  }
+  /* draw_footer_bar() reasserts the region at the new height, wipes the rows
+     we vacated (g_last_bottom tracks them) and repaints the bar; its cap_rc
+     restores the cursor to wherever it was, which after a resize is the old
+     prompt row. Park it on the prompt row's new home so the caller's redraw
+     lands there instead of on a stranded row. */
+  draw_footer_bar(g_last_fs);
+  buf b = {0};
+  cap_cup(&b, st_tx_bottom() - 1, 0);
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
 }
 
 static void tok_str(buf *b, long n) {
@@ -415,10 +464,16 @@ ptrdiff_t read_line_ui(char **out, size_t *cap, const FooterStats *fs) {
   buf draft = {0}; /* what was being typed before the first Up */
   int hist = -1;   /* -1: the line being typed; else an index into g_hist */
 
+  g_last_fs = fs;
   tty_cbreak();
   for (;;) {
+    if (tty_winch()) { /* a resize: relayout to the new height/width */
+      status_on_resize();
+      prompt_redraw(b.p ? b.p : "", fs);
+    }
     unsigned char c;
     if (read(0, &c, 1) != 1) {
+      if (errno == EINTR) continue; /* SIGWINCH (or a signal): loop, redraw */
       tty_cooked();
       buf_free(&b);
       buf_free(&draft);

@@ -33,6 +33,10 @@ size_t take_cols(const char *s, size_t n, size_t maxcols); /* byte offset */
    filter and the prompt sanitiser. Returns nonzero if c was consumed. */
 int ansi_skip(int *state, unsigned char c);
 
+/* 1 if a SIGWINCH arrived since the last call (and clears it). Installed only
+   when the pinned bar is active; a resized terminal must be relaid out. */
+int tty_winch(void);
+
 void tty_restore(void);
 void tty_cbreak(void); /* no echo, no line buffering: ESC arrives alone */
 void tty_cooked(void);

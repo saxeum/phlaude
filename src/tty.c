@@ -74,6 +74,24 @@ size_t take_cols(const char *s, size_t n, size_t maxcols) {
 }
 
 volatile sig_atomic_t g_cancel;
+static volatile sig_atomic_t g_winch;
+
+/* A resize does not redraw anything by itself: the default SIGWINCH action is
+   ignore, so the pinned footer would stay at its old rows (stranding dead rows
+   below it) until the next Enter. Catch it and let the UI redraw on the next
+   read. Installed only when the bar is pinned (g_ui), so a piped run is
+   untouched. */
+static void on_sigwinch(int sig) {
+  (void)sig;
+  g_winch = 1;
+}
+
+/* 1 if a SIGWINCH arrived since the last call, and clears it. */
+int tty_winch(void) {
+  if (!g_winch) return 0;
+  g_winch = 0;
+  return 1;
+}
 
 void tty_restore(void) {
   if (!g_cbreak) return;
@@ -92,8 +110,14 @@ static void on_sigint(int sig) {
 void tty_cbreak(void) {
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
-  sa.sa_handler = on_sigint;
+  sa.sa_handler = on_sigint; /* sa_flags stays 0: read() returns EINTR */
   sigaction(SIGINT, &sa, NULL);
+  if (g_ui) {
+    struct sigaction sw;
+    memset(&sw, 0, sizeof sw);
+    sw.sa_handler = on_sigwinch;
+    sigaction(SIGWINCH, &sw, NULL);
+  }
 
   /* With the pane view on, stdin belongs to the terminal's own line editor:
      chat reads whole cooked lines and never competes for a keystroke. */
