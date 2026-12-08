@@ -306,6 +306,26 @@ static void test_tool_schema(void) {
   buf_free(&p);
 }
 
+/* The brave helper, offline: BRAVE_FIXTURE makes it shape a saved response
+   instead of calling the API, so the field extraction and markup stripping are
+   pinned without a key or a socket. Runs from the repo root (make test). */
+static void test_brave_helper(void) {
+  FILE *f = popen("BRAVE_FIXTURE=tests/brave_fixture.json tools/brave query 2>&1",
+                  "r");
+  CHECK(f != NULL);
+  if (!f) return;
+  char out[4096];
+  size_t n = fread(out, 1, sizeof out - 1, f);
+  out[n] = 0;
+  int rc = pclose(f);
+  CHECK(rc == 0);
+  CHECK(strstr(out, "First hit") != NULL);       /* title kept */
+  CHECK(strstr(out, "<b>") == NULL);             /* markup stripped */
+  CHECK(strstr(out, "https://example.com/one") != NULL);
+  CHECK(strstr(out, "Snippet with markup") != NULL);
+  CHECK(strstr(out, "Second hit") != NULL);
+}
+
 static void test_pane_id(void) {
   char id[64];
   /* the shape `herdr pane split`/`current` returns, with fields before it */
@@ -333,6 +353,7 @@ int main(void) {
   test_cap_result();
   test_tool_schema();
   test_pane_id();
+  test_brave_helper();
 
   if (fails) {
     printf("%d check(s) failed\n", fails);

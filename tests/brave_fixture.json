@@ -1,0 +1,16 @@
+{
+  "web": {
+    "results": [
+      {
+        "title": "First <b>hit</b>",
+        "url": "https://example.com/one",
+        "description": "Snippet with <strong>markup</strong> and an &amp; entity."
+      },
+      {
+        "title": "Second hit",
+        "url": "https://example.com/two",
+        "description": ""
+      }
+    ]
+  }
+}
