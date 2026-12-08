@@ -181,3 +181,45 @@ redundant; delete the second pair.
   `/compact`; out of scope here.)
 - Does OpenRouter's cache key on the system prompt alone or the whole
   prefix? Affects whether trimming the tail is enough.
+
+
+## Update: the CH% mystery is provider routing (fixed)
+
+The low `CH%` was not the harness churning the cache. It was OpenRouter's
+default **auto-routing**.
+
+OpenRouter serves `deepseek/deepseek-v4.1-flash` from **33 upstream
+providers** (DeepInfra, Fireworks, Wafer, Together, ...; no native DeepSeek
+endpoint). Prompt caching is **per-backend**: the cache only hits when the
+*same* provider handles consecutive requests. phlaude sent no `provider`
+object, so OpenRouter load-balanced across backends and the cache missed.
+
+Measured, same long prompt (`cached_tokens` from the response):
+
+| routing | providers seen | cache hit |
+|---|---|---|
+| auto (old) | Fireworks, DeepInfra, Wafer | 0, 1920, 1920, 1914, **0** |
+| pinned `order:[DeepInfra,...]` | DeepInfra every time | 1920, 1920, 1920 (~94%) |
+
+Two byte-identical requests went to two different providers, both
+`cached_tokens: 0`.
+
+Note: cache also needs a **minimum prefix** — a very short prompt (42 tokens)
+reports 0 even pinned; ~2k tokens hits ~94%. So early-turn `CH%` is low
+simply because there is little prefix yet to cache.
+
+**Fix (`src/api.c`, `providers_json()`):** send
+`"provider":{"order":[...],"allow_fallbacks":true}` pinning a priority list
+(`DEFAULT_PROVIDERS` in `src/api.h`, overridable with `$CHAT_PROVIDERS`,
+empty string = auto). `allow_fallbacks` stays true so a down/over-capacity
+provider fails over instead of erroring; a rare fallback costs one cold
+cache, which is worth the resilience.
+
+In a 5-turn session `CH%` now climbs 36 -> 62 -> 73 -> 79 -> 82% instead of
+stalling at 30-48%.
+
+### `CH%` line in the footer
+
+The `CH%` shown is `cached_tokens / prompt_tokens` from the provider's own
+usage block, so it is the real hit rate. With the pin it approaches 100% as
+the prefix grows; the ceiling is the first-turn cold miss.

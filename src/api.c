@@ -320,12 +320,43 @@ static size_t sse_write(char *ptr, size_t sz, size_t nm, void *ud) {
   return sz * nm;
 }
 
+/* Append the OpenRouter \"provider\" object pinning the upstream list (csv),
+   or nothing when csv is empty. allow_fallbacks stays true so a down provider
+   fails over instead of erroring. Exposed so the unit tests can check the
+   shape without a socket. */
+void providers_json(buf *o, const char *csv) {
+  if (!csv || !*csv) return;
+  buf_adds(o, ",\"provider\":{\"order\":[");
+  int first = 1;
+  for (const char *p = csv; *p;) {
+    const char *e = p;
+    while (*e && *e != ',') e++;
+    if (e > p) {
+      if (!first) buf_addc(o, ',');
+      buf_addc(o, '"');
+      buf_add(o, p, (size_t)(e - p));
+      buf_addc(o, '"');
+      first = 0;
+    }
+    p = *e ? e + 1 : e;
+  }
+  buf_adds(o, "],\"allow_fallbacks\":true}");
+}
+
 int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
   g_body.n = 0;
   if (g_body.p) g_body.p[0] = 0;
 
   buf_adds(&g_body, "{\"model\":\"" MODEL_ID "\",\"stream\":true,"
-                    "\"stream_options\":{\"include_usage\":true},\"messages\":[");
+                    "\"stream_options\":{\"include_usage\":true}");
+  /* Pin the upstream provider: prompt caching is per-backend, so letting
+     auto-routing pick a different provider per request defeats it (measured:
+     pinned ~94% cache hit, unpinned scattered 0/94/0%). See api.h. */
+  {
+    const char *pv = getenv("CHAT_PROVIDERS");
+    providers_json(&g_body, pv ? pv : DEFAULT_PROVIDERS);
+  }
+  buf_adds(&g_body, ",\"messages\":[");
   for (int i = 0; i < nmsgs; i++) {
     const Msg *m = &msgs[i];
     if (i) buf_addc(&g_body, ',');

@@ -294,6 +294,32 @@ static void test_cap_result(void) {
   buf_free(&b);
 }
 
+/* The provider pin: shaped right, comma-split, empty means "emit nothing". */
+static void test_providers_json(void) {
+  buf b = {0};
+  providers_json(&b, "DeepInfra,Fireworks,Together");
+  CHECK_STR(b.p,
+            ",\"provider\":{\"order\":[\"DeepInfra\",\"Fireworks\",\"Together\"],"
+            "\"allow_fallbacks\":true}");
+  buf_free(&b);
+
+  /* surrounding spaces and empty fields are tolerated, not emitted */
+  buf c = {0};
+  providers_json(&c, " Only ,,Second ");
+  CHECK_STR(c.p,
+            ",\"provider\":{\"order\":[\" Only \",\"Second \"],"
+            "\"allow_fallbacks\":true}");
+  buf_free(&c);
+
+  /* no pin: nothing added, auto-routing stands */
+  buf d = {0};
+  providers_json(&d, "");
+  CHECK(d.n == 0);
+  providers_json(&d, NULL);
+  CHECK(d.n == 0);
+  buf_free(&d);
+}
+
 static void test_tool_schema(void) {
   CHECK(strstr(bash_tool_desc(), "log") != NULL);
   buf p = {0};
@@ -360,6 +386,7 @@ int main(void) {
   test_log_summary();
   test_cap_result();
   test_tool_schema();
+  test_providers_json();
   test_pane_id();
   test_brave_helper();
 

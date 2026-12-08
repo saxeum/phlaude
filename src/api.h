@@ -13,6 +13,18 @@
 #define DEFAULT_BASE "https://openrouter.ai/api/v1"
 #define KEY_NAME "OPENROUTER_API_KEY"
 
+/* OpenRouter serves this model from 30+ upstreams. With the default
+   auto-routing a request can land on a different backend each time, and
+   prompt caching is per-backend: the cache only hits if the *same* provider
+   handles consecutive requests. Pin a priority order so the prefix cache is
+   reused. allow_fallbacks stays true, so a provider that is down or over
+   capacity still fails over rather than erroring; a fallback is rare enough
+   that the occasional cold cache is worth the resilience.
+
+   Override with $CHAT_PROVIDERS (comma-separated) to pick providers closer
+   to you or cheaper ones; empty means OpenRouter's default auto-routing. */
+#define DEFAULT_PROVIDERS "DeepInfra,Fireworks,Together,DeepSeek"
+
 typedef struct {
   char *id;
   char *name;
@@ -64,6 +76,10 @@ void sse_feed(Stream *st, const char *ptr, size_t n);
 
 /* Point the client at base with key; quiet hides the reasoning stream. */
 int api_init(const char *base, const char *key, int quiet);
+
+/* Append an OpenRouter "provider" object pinning the upstream list (csv),
+   or nothing when csv is empty. Testable without a socket. */
+void providers_json(buf *o, const char *csv);
 
 /* One request for the whole conversation. 0 ok, -1 error, -2 interrupted. */
 int stream_request(Stream *st, const Msg *msgs, int nmsgs);
