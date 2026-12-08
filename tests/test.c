@@ -15,6 +15,7 @@
 
 #include "../src/api.h"
 #include "../src/bash.h"
+#include "../src/ctx.h"
 #include "../src/json.h"
 #include "../src/panes.h"
 #include "../src/tty.h"
@@ -295,6 +296,107 @@ static void test_cap_result(void) {
 }
 
 /* The provider pin: shaped right, comma-split, empty means "emit nothing". */
+
+/* ---------------------------------------------------------------- eviction */
+
+/* Build a Msg with a role and some content; tcs==0 for none. */
+static Msg mk(const char *role, const char *content, int ntc) {
+  Msg m;
+  memset(&m, 0, sizeof m);
+  m.role = xstrdup(role);
+  if (content) m.content = xstrdup(content);
+  if (ntc) {
+    m.tcs = calloc((size_t)ntc, sizeof *m.tcs);
+    m.ntc = ntc;
+  }
+  return m;
+}
+
+static int has_role(Msg *msgs, int n, const char *role, const char *content) {
+  for (int i = 0; i < n; i++)
+    if (!strcmp(msgs[i].role, role) && msgs[i].content &&
+        !strcmp(msgs[i].content, content))
+      return 1;
+  return 0;
+}
+
+static void free_all(Msg *msgs, int n) {
+  for (int i = 0; i < n; i++) msg_free(&msgs[i]);
+}
+
+static void test_evict(void) {
+  /* under budget: array untouched */
+  {
+    Msg m[2] = {mk("system", "sys", 0), mk("user", "hi", 0)};
+    int n = evict_to_budget(m, 2, 10, 100, CTX_MIN_KEEP);
+    CHECK(n == 2);
+    free_all(m, 2);
+  }
+
+  /* three turns, tiny budget: the oldest turn (and its tool result) is gone,
+     the system prompt and the two newest turns survive. */
+  {
+    Msg *m = calloc(8, sizeof *m);
+    int n = 0;
+    m[n++] = mk("system", "sys", 0);
+    m[n++] = mk("user", "u1", 0);
+    m[n++] = mk("assistant", NULL, 1); /* tool_calls */
+    m[n - 1].tcs[0].id = xstrdup("call_1");
+    m[n - 1].tcs[0].name = xstrdup("bash");
+    buf_adds(&m[n - 1].tcs[0].args, "{\"command\":\"ls\"}");
+    m[n++] = mk("tool", "big output here", 0);
+    m[n - 1].tool_call_id = xstrdup("call_1");
+    m[n++] = mk("user", "u2", 0);
+    m[n++] = mk("assistant", "a2", 0);
+    m[n++] = mk("user", "u3", 0);
+    m[n++] = mk("assistant", "a3", 0);
+    CHECK(n == 8);
+
+    int kept = evict_to_budget(m, n, 1000, 10, CTX_MIN_KEEP);
+    CHECK(kept == 5);
+    CHECK_STR(m[0].role, "system"); /* pinned */
+    CHECK(has_role(m, kept, "user", "u1") == 0);
+    CHECK(has_role(m, kept, "tool", "big output here") == 0);
+    CHECK(has_role(m, kept, "user", "u2") == 1);
+    CHECK(has_role(m, kept, "user", "u3") == 1);
+    CHECK(has_role(m, kept, "assistant", "a3") == 1);
+
+    /* pairing holds: every tool result has a preceding tool_calls and vice
+       versa in what remains. */
+    for (int i = 0; i < kept; i++) {
+      if (!strcmp(m[i].role, "tool"))
+        CHECK(m[i].tool_call_id != NULL);
+      if (!strcmp(m[i].role, "assistant"))
+        for (int k = 0; k < m[i].ntc; k++) CHECK(m[i].tcs[k].id != NULL);
+    }
+    free_all(m, kept);
+    free(m);
+  }
+
+  /* min_keep reserves the newest turns even when way over budget */
+  {
+    Msg *m = calloc(8, sizeof *m);
+    int n = 0;
+    m[n++] = mk("system", "sys", 0);
+    m[n++] = mk("user", "u1", 0);
+    m[n++] = mk("assistant", "a1", 0);
+    m[n++] = mk("user", "u2", 0);
+    m[n++] = mk("assistant", "a2", 0);
+    m[n++] = mk("user", "u3", 0);
+    m[n++] = mk("assistant", "a3", 0);
+    CHECK(n == 7);
+    int kept = evict_to_budget(m, n, 999999, 1, 2);
+    /* 3 turns, keep 2: exactly one turn dropped (u1+a1) */
+    CHECK(kept == 5);
+    CHECK(has_role(m, kept, "user", "u1") == 0);
+    CHECK(has_role(m, kept, "user", "u2") == 1);
+    CHECK(has_role(m, kept, "user", "u3") == 1);
+    free_all(m, kept);
+    free(m);
+  }
+}
+
+
 static void test_providers_json(void) {
   buf b = {0};
   providers_json(&b, "DeepInfra,Fireworks,Together");
@@ -385,6 +487,7 @@ int main(void) {
   test_bash_args();
   test_log_summary();
   test_cap_result();
+  test_evict();
   test_tool_schema();
   test_providers_json();
   test_pane_id();

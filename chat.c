@@ -40,14 +40,13 @@
 
 #include "src/api.h"
 #include "src/bash.h"
+#include "src/ctx.h"
 #include "src/json.h"
 #include "src/panes.h"
 #include "src/tty.h"
 #include "src/ui.h"
 #include "src/util.h"
 
-/* Tool output kept in the conversation before the oldest results are elided. */
-#define HIST_TOOL_BUDGET (256 * 1024)
 #define MAX_ITER 64
 #define MAX_RETRY 2  /* extra trips when a response comes back empty */
 
@@ -77,23 +76,9 @@ static void conv_reset(void) {
   g_nmsg = 1;
 }
 
-/* Keep the tool output in the conversation within a budget: the oldest
-   results go first, the two most recent stay intact. */
-static void trim_history(void) {
-  size_t total = 0;
-  for (int i = 0; i < g_nmsg; i++)
-    if (!strcmp(g_msgs[i].role, "tool") && g_msgs[i].content)
-      total += strlen(g_msgs[i].content);
-  if (total <= HIST_TOOL_BUDGET) return;
-  for (int i = 0; i < g_nmsg && total > HIST_TOOL_BUDGET; i++) {
-    if (strcmp(g_msgs[i].role, "tool") || !g_msgs[i].content) continue;
-    if (i >= g_nmsg - 2) continue;
-    total -= strlen(g_msgs[i].content);
-    free(g_msgs[i].content);
-    g_msgs[i].content = xstrdup("[earlier output elided to keep the context small]");
-    total += strlen(g_msgs[i].content);
-  }
-}
+/* Prompt tokens the provider reported for the last request. The next request's
+   eviction decision is based on this measured size, not a byte guess. */
+static long g_last_ptok;
 
 static void foot_add_usage(FooterStats *fs, Stream *st) {
   fs->in += st->ptok;
@@ -230,10 +215,12 @@ static int agent_turn(FooterStats *fs) {
     memset(&st, 0, sizeof st);
     st.t0 = now_s();
 
-    trim_history();
+    g_nmsg = evict_to_budget(g_msgs, g_nmsg, g_last_ptok,
+                             CTX_BUDGET_TOKENS, CTX_MIN_KEEP);
     int rc = stream_request(&st, g_msgs, g_nmsg);
     fs->reqs++;
     foot_add_usage(fs, &st);
+    g_last_ptok = st.ptok;
     if (st.t_first && st.t_last > st.t_first) gen += st.t_last - st.t_first;
     if (!ttft && st.t_first) ttft = st.t_first - st.t0;
     out += st.ctok;
