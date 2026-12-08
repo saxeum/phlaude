@@ -26,6 +26,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -79,6 +80,7 @@ static void die(const char *fmt, ...) {
 }
 
 static void buf_reserve(buf *b, size_t need) {
+  if (need > SIZE_MAX / 2) die("string too large"); /* keeps the sum below */
   if (b->n + need + 1 <= b->cap) return;
   size_t nc = b->cap ? b->cap : 4096;
   while (nc < b->n + need + 1) nc *= 2;
@@ -96,6 +98,10 @@ static void buf_add(buf *b, const char *s, size_t n) {
 }
 
 static void buf_adds(buf *b, const char *s) { buf_add(b, s, strlen(s)); }
+
+static void buf_copy(buf *dst, const buf *src) {
+  if (src && src->n) buf_add(dst, src->p, src->n);
+}
 
 static void buf_addc(buf *b, char c) {
   buf_reserve(b, 1);
@@ -1518,6 +1524,149 @@ static void prompt_done(const char *text) {
   buf_free(&b);
 }
 
+/* ------------------------------------------------------------ prompt editor */
+
+/* Earlier queries, newest last. In memory for the session only. */
+static char **g_hist;
+static int g_nhist, g_cap_hist;
+
+static void hist_push(const char *s) {
+  if (!s || !*s) return;
+  if (g_nhist && !strcmp(g_hist[g_nhist - 1], s)) return; /* no repeats */
+  if (g_nhist == g_cap_hist) {
+    g_cap_hist = g_cap_hist ? g_cap_hist * 2 : 32;
+    g_hist = realloc(g_hist, (size_t)g_cap_hist * sizeof *g_hist);
+    if (!g_hist) die("out of memory");
+  }
+  g_hist[g_nhist++] = xstrdup(s);
+}
+
+/* Drop the last character (all its UTF-8 bytes) from b. */
+static void drop_last_char(buf *b) {
+  if (!b->n) return;
+  size_t n = b->n - 1;
+  while (n > 0 && ((unsigned char)b->p[n] & 0xC0) == 0x80) n--;
+  b->n = n;
+  if (b->p) b->p[n] = 0;
+}
+
+/* Rewind onto the prompt row, clear it and everything under it (the footer),
+   then redraw both with text on the prompt line. Used while editing. */
+static void prompt_redraw(const char *text) {
+  int width = term_width();
+  size_t cols = 2 + disp_cols(text, strlen(text));
+  int rows = width > 0 ? (int)(cols / (size_t)width) : 0;
+  buf b = {0};
+  buf_addc(&b, '\r');
+  if (rows > 0) buf_addf(&b, "\033[%dA", rows);
+  buf_adds(&b, "\033[J");
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
+  draw_prompt();
+  if (*text) (void)!write(1, text, strlen(text));
+}
+
+/* Read one line on a terminal: type, backspace, ^U, ^D, and Up/Down to walk
+   the queries already sent. Nothing is left for the tty to echo, which is
+   also why arrow keys can no longer inject junk into a message. */
+static ssize_t read_line_ui(char **out, size_t *cap) {
+  buf b = {0};
+  buf draft = {0}; /* what was being typed before the first Up */
+  int hist = -1;   /* -1: the line being typed; else an index into g_hist */
+
+  tty_cbreak();
+  for (;;) {
+    unsigned char c;
+    if (read(0, &c, 1) != 1) {
+      tty_cooked();
+      buf_free(&b);
+      buf_free(&draft);
+      return -1;
+    }
+
+    if (c == '\n' || c == '\r') {
+      fputc('\n', stdout); /* prompt_done() expects the echoed newline */
+      fflush(stdout);
+      break;
+    }
+    if (c == 0x04) { /* ^D */
+      if (!b.n) {
+        tty_cooked();
+        buf_free(&b);
+        buf_free(&draft);
+        return -1;
+      }
+      continue;
+    }
+    if (c == 0x7f || c == 0x08) {
+      if (b.n) {
+        drop_last_char(&b);
+        fputs("\b \b", stdout);
+        fflush(stdout);
+      }
+      continue;
+    }
+    if (c == 0x15) { /* ^U */
+      b.n = 0;
+      prompt_redraw("");
+      continue;
+    }
+    if (c == 0x1b) { /* ESC, and the CSI sequences that begin with it */
+      unsigned char s[2] = {0, 0};
+      int got = 0;
+      struct pollfd p = {0, POLLIN, 0};
+      while (got < 2 && poll(&p, 1, 40) > 0 && read(0, &s[got], 1) == 1) got++;
+
+      if (got == 2 && s[0] == '[' && (s[1] == 'A' || s[1] == 'B')) {
+        int want_up = s[1] == 'A';
+        if (want_up) {
+          if (!g_nhist) continue;
+          if (hist < 0) { /* keep the half-typed line for when we come back */
+            buf_free(&draft);
+            draft = (buf){0};
+            buf_add(&draft, b.p ? b.p : "", b.n);
+            hist = g_nhist - 1;
+          } else if (hist > 0) {
+            hist--;
+          }
+        } else {
+          if (hist < 0) continue;
+          hist++;
+          if (hist >= g_nhist) hist = -1;
+        }
+        buf_free(&b);
+        b = (buf){0};
+        if (hist < 0) buf_copy(&b, &draft);
+        else buf_adds(&b, g_hist[hist]);
+        prompt_redraw(b.p ? b.p : "");
+      } else if (got == 0) { /* a lone ESC clears the line */
+        b.n = 0;
+        prompt_redraw("");
+      }
+      continue;
+    }
+    if (c >= 0x20) { /* printable: keep and echo */
+      buf_addc(&b, (char)c);
+      fputc((char)c, stdout);
+      fflush(stdout);
+    }
+  }
+
+  tty_cooked();
+  buf_free(&draft);
+  if (*cap < b.n + 1) {
+    free(*out);
+    *out = malloc(b.n + 1);
+    if (!*out) die("out of memory");
+    *cap = b.n + 1;
+  }
+  memcpy(*out, b.p ? b.p : "", b.n + 1);
+  ssize_t len = (ssize_t)b.n;
+  buf_free(&b);
+  return len;
+}
+
 /* -------------------------------------------------------------- bootstrap */
 
 static char *env_file_get(const char *path, const char *name) {
@@ -1692,13 +1841,21 @@ int main(int argc, char **argv) {
         fflush(stdout);
       }
 
-      ssize_t r = getline(&line, &cap, stdin);
-      if (r <= 0) break;
-      while (r && (line[r - 1] == '\n' || line[r - 1] == '\r')) line[--r] = 0;
-      sanitize_line(line);
-      r = (ssize_t)strlen(line);
+      ssize_t r;
+      if (g_ui) {
+        r = read_line_ui(&line, &cap); /* already free of escape sequences */
+      } else {
+        r = getline(&line, &cap, stdin);
+        if (r > 0) {
+          while (r && (line[r - 1] == '\n' || line[r - 1] == '\r')) line[--r] = 0;
+          sanitize_line(line);
+          r = (ssize_t)strlen(line);
+        }
+      }
+      if (r < 0) break;
       if (g_ui) prompt_done(r ? line : NULL);
       if (!r) continue;
+      hist_push(line);
       if (!strcmp(line, "/exit") || !strcmp(line, "/quit") || !strcmp(line, "exit"))
         break;
       if (!strcmp(line, "/reset")) {
