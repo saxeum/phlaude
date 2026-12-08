@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "api.h"
+#include "caps.h"
 #include "ctx.h"
 #include "tty.h"
 #include "ui.h"
@@ -63,13 +64,15 @@ static void clip_line(buf *dst, const char *s, size_t n, int width) {
    the width so the bar can never wrap into itself or scroll the screen. */
 static void draw_footer_bar(const FooterStats *fs) {
   buf b = {0};
-  buf_adds(&b, "\0337");       /* DECSC */
-  buf_adds(&b, "\033[?7l");    /* autowrap off: an overlong footer line clips
+  cap_sc(&b); /* save cursor */
+  cap_rmam(&b); /* autowrap off: an overlong footer line clips
                                    at the edge instead of wrapping into the
                                    bar (or scrolling) on a narrow terminal */
   /* re-assert the region every draw: a resize changes term_rows() and the
-     reserved rows must follow, and a stray region reset is repaired here */
-  buf_addf(&b, "\033[1;%dr", st_tx_bottom());
+     reserved rows must follow, and a stray region reset is repaired here.
+     The sequence is the terminal's own change_scroll_region, not a guessed
+     one (ncurses' rule: a capability we do not have is not used). */
+  cap_csr(&b, 0, st_tx_bottom() - 1);
   int width = term_width();
   /* render the footer, then clip it line by line to the width */
   buf ft = {0};
@@ -83,17 +86,17 @@ static void draw_footer_bar(const FooterStats *fs) {
   int row = st_foot_top();
   for (size_t i = 0, start = 0; i <= ft.n; i++) {
     if (i < ft.n && ft.p[i] != '\n') continue;
-    buf_addf(&b, "\033[%d;1H", row);
-    buf_adds(&b, "\033[K");            /* clear the row before we write it */
+    cap_cup(&b, row - 1, 0); /* caps are 0-based */
+    cap_el(&b);              /* clear the row before we write it */
     clip_line(&b, ft.p + start, i - start, width);
     row++;
     start = i + 1;
   }
   buf_free(&ft);
   buf_adds(&b, C_RST);
-  buf_adds(&b, "\033[J"); /* no stale tails under the bar */
-  buf_adds(&b, "\033[?7h"); /* autowrap back on for the transcript */
-  buf_adds(&b, "\0338");    /* DECRC */
+  cap_ed(&b);   /* no stale tails */
+  cap_smam(&b); /* autowrap back on */
+  cap_rc(&b);   /* restore cursor */
   fflush(stdout);
   (void)!write(1, b.p, b.n);
   buf_free(&b);
@@ -102,11 +105,13 @@ static void draw_footer_bar(const FooterStats *fs) {
 void status_init(const FooterStats *fs) {
   if (!g_ui) return;
   if (term_rows() < ST_FOOT_ROWS + 5) return; /* too short to pin */
+  caps_init();
+  if (!caps_has_csr()) return; /* no scroll region: keep the inline layout */
   g_pinned = 1;
   atexit(status_fini); /* a die() or a stray path must not leave the region set */
   buf b = {0};
-  buf_addf(&b, "\033[1;%dr", st_tx_bottom()); /* scroll only the transcript */
-  buf_addf(&b, "\033[%d;1H", st_tx_bottom()); /* park on the prompt row */
+  cap_csr(&b, 0, st_tx_bottom() - 1); /* transcript scrolls */
+  cap_cup(&b, st_tx_bottom() - 1, 0); /* park on prompt row */
   fflush(stdout);
   (void)!write(1, b.p, b.n);
   buf_free(&b);
@@ -117,8 +122,9 @@ void status_fini(void) {
   if (!g_pinned) return;
   g_pinned = 0;
   buf b = {0};
-  buf_adds(&b, "\033[r");                  /* full-screen region again */
-  buf_addf(&b, "\033[%d;1H\033[J", st_foot_top()); /* clear the reserved rows */
+  cap_csr(&b, 0, term_rows() - 1); /* full-screen region again */
+  cap_cup(&b, st_foot_top() - 1, 0);
+  cap_ed(&b); /* clear the reserved rows */
   fflush(stdout);
   (void)!write(1, b.p, b.n);
   buf_free(&b);
@@ -202,7 +208,7 @@ static void ctx_bar(buf *b, long ctx) {
 static void footer_text(buf *b, const FooterStats *fs) {
   /* line 1: working directory */
   cwd_str(b, (size_t)term_width() - 1);
-  if (g_ui) buf_adds(b, "\033[K");
+  if (g_ui) cap_el(b);
   buf_addc(b, '\n');
 
   /* line 2: session totals, cache rate, cost, context bar, model, state */
@@ -229,7 +235,7 @@ static void footer_text(buf *b, const FooterStats *fs) {
   } else {
     buf_adds(b, "\xe2\x80\xa2");
   }
-  if (g_ui) buf_adds(b, "\033[K");
+  if (g_ui) cap_el(b);
   buf_addc(b, '\n');
 
   /* line 3: last turn's speed and what happened to the context */
@@ -245,7 +251,7 @@ static void footer_text(buf *b, const FooterStats *fs) {
   if (fs->evict_events)
     buf_addf(b, " \xc2\xb7 compacted %dx", fs->evict_events);
   if (fs->cancelled) buf_adds(b, " \xc2\xb7 cancelled");
-  if (g_ui) buf_adds(b, "\033[K");
+  if (g_ui) cap_el(b);
 }
 
 /* Footer as three plain lines, for one-shot use and piped stdin. */
@@ -268,8 +274,9 @@ void draw_prompt(const FooterStats *fs) {
   if (g_pinned) {
     /* the prompt sits on the last row of the scroll region; the footer is a
        fixed bar below it and is refreshed separately */
-    buf_addf(&b, "\033[%d;1H", st_tx_bottom());
-    buf_adds(&b, "\r\033[K");
+    cap_cup(&b, st_tx_bottom() - 1, 0);
+    buf_addc(&b, '\r');
+    cap_el(&b);
     buf_adds(&b, C_USER);
     buf_adds(&b, "> ");
     buf_adds(&b, C_RST);
@@ -279,12 +286,14 @@ void draw_prompt(const FooterStats *fs) {
     draw_footer_bar(fs);
     return;
   }
-  buf_adds(&b, "\r\033[K");   /* wipe the row the prompt goes on */
+  buf_addc(&b, '\r');
+  cap_el(&b); /* wipe the row */
   buf_addc(&b, '\n');
   buf_adds(&b, C_DIM);
   footer_text(&b, fs);
   buf_adds(&b, C_RST);
-  buf_adds(&b, "\r\033[3A");  /* three lines up: the prompt row */
+  buf_addc(&b, '\r');
+  cap_cuu(&b, 3); /* three lines up: the prompt row */
   buf_adds(&b, C_USER);
   buf_adds(&b, "> ");
   buf_adds(&b, C_RST);
@@ -348,8 +357,8 @@ static void prompt_rewind(const char *text, int extra_rows) {
   int rows = width > 0 ? (int)(cols / (size_t)width) : 0;
   buf b = {0};
   buf_addc(&b, '\r');
-  buf_addf(&b, "\033[%dA", rows + extra_rows);
-  buf_adds(&b, "\033[J");
+  cap_cuu(&b, rows + extra_rows);
+  cap_ed(&b);
   fflush(stdout);
   (void)!write(1, b.p, b.n);
   buf_free(&b);
@@ -381,7 +390,11 @@ void prompt_done(const char *text) {
 /* While editing: wipe, then redraw the footer under a fresh prompt. */
 static void prompt_redraw(const char *text, const FooterStats *fs) {
   if (g_pinned) {
-    fputs("\r\033[K", stdout);
+    buf tb = {0};
+    buf_addc(&tb, '\r');
+    cap_el(&tb);
+    fwrite(tb.p, 1, tb.n, stdout);
+    buf_free(&tb);
     fputs(C_USER, stdout);
     fputs("> ", stdout);
     fputs(C_RST, stdout);

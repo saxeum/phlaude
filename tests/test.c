@@ -15,6 +15,7 @@
 
 #include "../src/api.h"
 #include "../src/bash.h"
+#include "../src/caps.h"
 #include "../src/ctx.h"
 #include "../src/json.h"
 #include "../src/panes.h"
@@ -599,6 +600,31 @@ static void test_brave_helper(void) {
   CHECK(strstr(out, "Second hit") != NULL);
 }
 
+
+static void test_caps(void) {
+  /* caps ask terminfo and fall back to VT100; both paths must produce a
+     non-empty, parameterised sequence at 0-based coordinates. */
+  caps_init();
+  buf b = {0};
+  cap_cup(&b, 0, 0);              /* row 1, col 1 */
+  CHECK(b.n > 0);
+  CHECK(memmem(b.p, b.n, "H", 1) != NULL); /* cup always ends in a cursor move */
+  buf_free(&b);
+
+  b = (buf){0};
+  cap_csr(&b, 0, 5);
+  if (caps_has_csr()) {
+    /* a real csr renders a set-margins sequence; parameters must not leak
+       as literal '%' or leave padding markers */
+    CHECK(b.n > 0);
+    CHECK(memmem(b.p, b.n, "%", 1) == NULL);
+    CHECK(memmem(b.p, b.n, "$<", 2) == NULL);
+  } else {
+    CHECK(b.n == 0); /* absent capability: emit nothing, never guess */
+  }
+  buf_free(&b);
+}
+
 static void test_pane_id(void) {
   char id[64];
   /* the shape `herdr pane split`/`current` returns, with fields before it */
@@ -633,6 +659,7 @@ int main(void) {
   test_trace_rec();
   test_tool_schema();
   test_providers_json();
+  test_caps();
   test_pane_id();
   test_brave_helper();
 
