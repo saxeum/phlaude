@@ -1,6 +1,7 @@
 # Context hygiene: plan
 
-Status: proposed. Scope: `chat.c` (`trim_history`, the turn loop), `src/api.c`
+Status: **implemented** (eviction, budget/hysteresis, 16 KB results); the
+trace + `/context` follow-up lives in `TRACE.md`. Scope: `chat.c` (`trim_history`, the turn loop), `src/api.c`
 (request building), `src/bash.c` (result budgets). No wire-format change.
 
 ## Why

@@ -1,6 +1,6 @@
 # Context, cost, and code-change: brainstorm and plans
 
-Status: brainstorm + plans. No code written. Builds on `CONTEXT.md` (the
+Status: **Plan A implemented** (see `TRACE.md`); Plan B still a plan. Builds on `CONTEXT.md` (the
 `evict_to_budget()` plan) and `PANES.md` (the pane view).
 
 Three related questions for this experiment:
@@ -158,14 +158,18 @@ Pairs with the checkpoint so the model sees exactly what changed.
 
 ## 3. Plans
 
-### Plan A — Context (do first; enables the rest)
+### Plan A — Context (do first; enables the rest) — DONE
 
-1. Session trace to jsonl (message + usage per turn).
+1. **Session trace to jsonl** — `src/trace.c`, one record per request to
+   `$CHAT_TRACE_DIR` or `~/.chat/sessions`; `turn/iter/ptok/cached/ctok/rtok/
+   cost/ttft/tok_s/nmsgs/dropped/tools`. See `TRACE.md`.
 2. `evict_to_budget()`: turn-aware drop, pinned system, `MIN_KEEP` — per
-   `CONTEXT.md`.
-3. Token budget + `CHAT_CTX_TOKENS`, hysteresis to a watermark.
-4. Lower `MAX_RESULT` to 16 KB.
-5. `/context` bar + next-request cost prediction + what-if.
+   `CONTEXT.md`. *(done, `292fcaf`)*
+3. Token budget + `CHAT_CTX_TOKENS`, hysteresis to a watermark. *(done)*
+4. Lower `MAX_RESULT` to 16 KB. *(done, `c603288`)*
+5. **`/context` bar + next-request cost prediction + what-if** — `context_report()`
+   + `ctx_preview_evict()`; predicts from the last request's own rate, shows the
+   turns/bytes/dollars a compaction would reclaim *before* paying the miss.
 
 ### Plan B — Code/git
 
@@ -179,8 +183,8 @@ Pairs with the checkpoint so the model sees exactly what changed.
 
 ## 4. Open decisions
 
-- **Trace location** — inside the repo (`.chat/`) for per-project analysis, or
-  `~/.chat/` to avoid polluting the tree?
+- **Trace location** — resolved: `$CHAT_TRACE_DIR` (empty disables), default
+  `~/.chat/sessions`; the repo stays clean.
 - **Summarizer model** — the same flash model, or a cheaper one? An
   output-token spend either way.
 - **Watermark value** — 70%? Tunable via env like the rest.

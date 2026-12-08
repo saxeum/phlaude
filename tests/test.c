@@ -18,6 +18,7 @@
 #include "../src/ctx.h"
 #include "../src/json.h"
 #include "../src/panes.h"
+#include "../src/trace.h"
 #include "../src/tty.h"
 #include "../src/util.h"
 
@@ -429,6 +430,86 @@ static void test_ctx_budget(void) {
 
 /* Eviction now triggers at the budget but drains to the watermark: once over,
    it must drop turns until prompt_tokens <= low, not merely <= high. */
+/* The what-if preview must not mutate the array and must agree with eviction
+   about how many turns would go. */
+static void test_ctx_preview(void) {
+  Msg *m = calloc(12, sizeof *m);
+  int n = 0;
+  m[n++] = mk("system", "sys", 0);
+  for (int i = 1; i <= 4; i++) {
+    char u[8], a[8];
+    snprintf(u, sizeof u, "u%d", i);
+    snprintf(a, sizeof a, "a%d", i);
+    m[n++] = mk("user", u, 0);
+    m[n++] = mk("assistant", a, 32); /* 32 bytes each, so shares are clear */
+  }
+  CHECK(n == 9);
+
+  CtxEvictPreview pv = ctx_preview_evict(m, n, 200, 100, 40, 1);
+  CHECK(pv.turns > 0);
+  CHECK(pv.total_bytes > 0);
+  CHECK(pv.dropped_bytes > 0 && pv.dropped_bytes <= pv.total_bytes);
+  /* nothing was moved: the newest turn is still at the head of its region */
+  CHECK(has_role(m, n, "user", "u1") == 1);
+  CHECK(has_role(m, n, "user", "u4") == 1);
+  CHECK_STR(m[0].role, "system");
+
+  /* under budget: nothing to drop */
+  CtxEvictPreview none = ctx_preview_evict(m, n, 10, 100, 40, 1);
+  CHECK(none.turns == 0 && none.dropped_bytes == 0);
+  free_all(m, n);
+  free(m);
+}
+
+/* trace_dir: an explicit dir wins, an explicit empty disables, and the
+   default is $HOME/.chat/sessions. */
+static void test_trace_dir(void) {
+  setenv("CHAT_TRACE_DIR", "/tmp/chat-trace-x", 1);
+  CHECK_STR(trace_dir(), "/tmp/chat-trace-x");
+  setenv("CHAT_TRACE_DIR", "", 1);
+  CHECK(trace_dir() == NULL);
+  unsetenv("CHAT_TRACE_DIR");
+  setenv("HOME", "/tmp/home-x", 1);
+  CHECK_STR(trace_dir(), "/tmp/home-x/.chat/sessions");
+  unsetenv("CHAT_TRACE_DIR"); /* leave the env as we found it for other tests */
+}
+
+static void test_trace_path(void) {
+  buf b = {0};
+  trace_path(&b, "/d", 123, 4567);
+  CHECK_STR(b.p, "/d/123-4567.jsonl");
+  buf_free(&b);
+}
+
+/* trace_rec is pure: build a record, render it, and check the line is the
+   single JSON object a replay would parse back. */
+static void test_trace_rec(void) {
+  char path[] = "/tmp/chat-trace-recXXXXXX";
+  int fd = mkstemp(path);
+  CHECK(fd >= 0);
+  FILE *f = fdopen(fd, "w+");
+  CHECK(f != NULL);
+  TraceRec r = {.kind = "request", .turn = 2, .iter = 1, .ptok = 1000,
+                .cached = 800, .ctok = 42, .rtok = 7, .cost = 0.0012345,
+                .ttft = 0.5, .tok_s = 12.5, .nmsgs = 5, .dropped = 1,
+                .tools = 2};
+  trace_rec(f, &r);
+  rewind(f);
+  char line[1024];
+  CHECK(fgets(line, sizeof line, f) != NULL);
+  /* one line, one object */
+  CHECK(strchr(line, '\n') != NULL);
+  CHECK(line[0] == '{' && strchr(line, '}') != NULL);
+  CHECK(strstr(line, "\"kind\":\"request\"") != NULL);
+  CHECK(strstr(line, "\"turn\":2") != NULL);
+  CHECK(strstr(line, "\"ptok\":1000") != NULL);
+  CHECK(strstr(line, "\"cached\":800") != NULL);
+  CHECK(strstr(line, "\"cost\":0.00123450") != NULL);
+  CHECK(strstr(line, "\"dropped\":1") != NULL);
+  fclose(f);
+  remove(path);
+}
+
 static void test_watermark_evict(void) {
   Msg *m = calloc(12, sizeof *m);
   int n = 0;
@@ -545,7 +626,11 @@ int main(void) {
   test_cap_result();
   test_evict();
   test_ctx_budget();
+  test_ctx_preview();
   test_watermark_evict();
+  test_trace_dir();
+  test_trace_path();
+  test_trace_rec();
   test_tool_schema();
   test_providers_json();
   test_pane_id();

@@ -47,4 +47,18 @@ long ctx_budget_tokens(void);
 long ctx_watermark_tokens(long budget, long pct);
 long ctx_watermark(void);
 
+
+/* A compaction's shape, computed without mutating the array: how many whole
+   turns eviction would drop now, and the content bytes they carry (vs the
+   whole array). Used by /context's what-if; the drop policy itself lives in
+   evict_to_budget(). */
+typedef struct {
+  int turns;        /* turns that would be dropped */
+  long dropped_bytes; /* content bytes in those turns */
+  long total_bytes;   /* content bytes in the whole array */
+} CtxEvictPreview;
+
+CtxEvictPreview ctx_preview_evict(const Msg *msgs, int n, long prompt_tokens,
+                                  long high, long low, int min_keep);
+
 #endif

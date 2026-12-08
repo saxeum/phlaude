@@ -43,6 +43,7 @@
 #include "src/ctx.h"
 #include "src/json.h"
 #include "src/panes.h"
+#include "src/trace.h"
 #include "src/tty.h"
 #include "src/ui.h"
 #include "src/util.h"
@@ -80,6 +81,12 @@ static void conv_reset(void) {
    eviction decision is based on this measured size, not a byte guess. */
 static long g_last_ptok;
 
+/* Turn numbering and the last eviction, kept for the session trace. g_turn is
+   the 1-based user turn; g_iter resets each turn and counts tool iterations
+   within it; g_evicted is how many whole turns the most recent eviction
+   dropped. */
+static int g_turn, g_iter, g_evicted;
+
 static void foot_add_usage(FooterStats *fs, Stream *st) {
   fs->in += st->ptok;
   fs->out += st->ctok;
@@ -88,6 +95,7 @@ static void foot_add_usage(FooterStats *fs, Stream *st) {
   fs->ctx = st->ptok;
   fs->ptok = st->ptok;
   fs->last_cached = st->cached;
+  fs->last_cost = st->cost; /* the request alone, for /context's what-if */
   fs->cost += st->cost; /* OpenRouter bills across many providers; it
                               reports what the request actually cost */
 }
@@ -206,21 +214,33 @@ static const char *empty_reason(const Stream *st) {
   return fr;
 }
 
+/* How many turns (user messages) are in msgs[0,n): what eviction counts. */
+static int count_turns(const Msg *msgs, int n) {
+  int t = 0;
+  for (int i = 0; i < n; i++)
+    if (!strcmp(msgs[i].role, "user")) t++;
+  return t;
+}
+
 /* Run one user turn to completion. 0 ok, -1 error, -2 interrupted. */
 static int agent_turn(FooterStats *fs) {
   double gen = 0, ttft = 0; /* generation time and first-token lag, summed */
   long out = 0;             /* tokens generated this turn */
   int retries = 0;          /* empty-response retries this turn */
+  g_iter = 0;               /* tool-iteration counter within this turn */
 
   for (int iter = 0; iter < MAX_ITER; iter++) {
     Stream st;
     memset(&st, 0, sizeof st);
     st.t0 = now_s();
 
-    int before = g_nmsg;
-    g_nmsg = evict_to_budget(g_msgs, g_nmsg, g_last_ptok,
-                             ctx_budget_tokens(), ctx_watermark(), CTX_MIN_KEEP);
-    if (g_nmsg < before) fs->evict_events++; /* a compaction happened */
+    int turns_before = count_turns(g_msgs, g_nmsg);
+    int ndrop = evict_to_budget(g_msgs, g_nmsg, g_last_ptok,
+                                ctx_budget_tokens(), ctx_watermark(),
+                                CTX_MIN_KEEP);
+    g_evicted = turns_before - count_turns(g_msgs, ndrop); /* whole turns */
+    g_nmsg = ndrop;
+    if (g_evicted > 0) fs->evict_events += g_evicted;
     int rc = stream_request(&st, g_msgs, g_nmsg);
     fs->reqs++;
     foot_add_usage(fs, &st);
@@ -229,6 +249,21 @@ static int agent_turn(FooterStats *fs) {
     if (!ttft && st.t_first) ttft = st.t_first - st.t0;
     out += st.ctok;
     thinking_close(&st);
+
+    /* Record the request before anything else consumes the stream: the
+       trace is the offline record of cost, cache and context shape. */
+    {
+      TraceRec tr = {.kind = "request", .turn = g_turn, .iter = g_iter + 1,
+                     .ptok = st.ptok, .cached = st.cached, .ctok = st.ctok,
+                     .rtok = st.rtok, .cost = st.cost,
+                     .ttft = st.t_first ? st.t_first - st.t0 : 0.0,
+                     /* same "too short to judge" guard as the footer */
+                     .tok_s = (st.t_last - st.t_first > 0.05 && st.ctok)
+                                  ? st.ctok / (st.t_last - st.t_first)
+                                  : 0.0,
+                     .nmsgs = g_nmsg, .dropped = g_evicted, .tools = st.ntc};
+      trace_write(&tr);
+    }
 
     if (rc == -2) {
       /* keep what the model had said, unless a tool call was in flight */
@@ -331,6 +366,7 @@ static int agent_turn(FooterStats *fs) {
     }
 
     fs->calls += ntc;
+    g_iter++;
     int interrupted = run_tool_turn(m);
     stream_free(&st);
     if (interrupted) {
@@ -377,7 +413,7 @@ int main(int argc, char **argv) {
       fprintf(stdout,
               "usage: chat [-q] [prompt ...]\n"
               "\n"
-              "  no arguments   interactive session (/reset, /exit)\n"
+              "  no arguments   interactive session (/reset, /context, /exit)\n"
               "  prompt ...     one-shot: run the turn and exit\n"
               "  -q, --quiet    hide the model's reasoning\n"
               "  --panes        experimental: reasoning and tool output in\n"
@@ -393,6 +429,10 @@ int main(int argc, char **argv) {
               "tokens\n(default 128k) down to $CHAT_CTX_WATERMARK percent of "
               "it (default\n%d), so history stays append-only between compactions. "
               "Providers: $CHAT_PROVIDERS.\n"
+              "/context shows the budget bar, the last request's cache and "
+              "cost, and a\nwhat-if for compacting now. Session traces go to "
+              "$CHAT_TRACE_DIR or\n~/.chat/sessions (one JSONL line per "
+              "request; empty $CHAT_TRACE_DIR disables).\n"
               "Commands run unsandboxed as you; output goes to "
               "%s/<pid>-<n>.log (kept, never pruned).\n",
               CTX_WATERMARK_PCT, log_dir());
@@ -468,8 +508,10 @@ int main(int argc, char **argv) {
 
   int rc = 0;
 
+  trace_begin();
   if (one_shot) {
     ewf(C_DIM, "[%s via %s | tool: bash]\n", MODEL_ID, base);
+    g_turn = 1;
     Msg *m = push_msg("user");
     m->content = prompt.p;
     prompt = (buf){0};
@@ -511,12 +553,21 @@ int main(int argc, char **argv) {
       if (!strcmp(line, "/reset")) {
         conv_reset();
         memset(&g_foot, 0, sizeof g_foot);
+        g_last_ptok = 0;
         ewf(C_DIM, "[history cleared]\n");
+        continue;
+      }
+      if (!strcmp(line, "/context")) {
+        CtxEvictPreview pv = ctx_preview_evict(g_msgs, g_nmsg, g_last_ptok,
+                                               ctx_budget_tokens(),
+                                               ctx_watermark(), CTX_MIN_KEEP);
+        context_report(&g_foot, g_nmsg, &pv);
         continue;
       }
 
       Msg *m = push_msg("user");
       m->content = xstrdup(line);
+      g_turn++;
       g_cancel = 0;
       tty_cbreak();
       int tres = agent_turn(&g_foot);
@@ -529,6 +580,7 @@ int main(int argc, char **argv) {
   }
 
   hist_free();
+  trace_close();
   curl_global_cleanup();
   return rc; /* 0 ok, 1 error, 130 interrupted (one-shot) */
 }
