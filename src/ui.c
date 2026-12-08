@@ -346,3 +346,71 @@ ptrdiff_t read_line_ui(char **out, size_t *cap, const FooterStats *fs) {
   buf_free(&b);
   return len;
 }
+
+/* ------------------------------------------------------------- /context */
+
+/* One line of the context report. Renders the bar, then the predicted
+   next-request cost scaled from the last request's measured cost by the size
+   ratio (a blend of cached/fresh is baked into that rate), and the what-if
+   for compacting now. All estimates carry "~": there is no tokenizer here. */
+void context_report(const FooterStats *fs, int nmsgs, const CtxEvictPreview *pv) {
+  long budget = ctx_budget_tokens();
+  long ctx = fs->ptok ? fs->ptok : fs->ctx;
+  buf b = {0};
+  buf_adds(&b, C_DIM);
+
+  /* headline: how full the context is, in tokens against the budget */
+  buf_adds(&b, "context ");
+  buf_adds(&b, C_RST);
+  ctx_bar(&b, ctx); /* sets/clears its own colour, leaves C_DIM pending */
+  buf_adds(&b, C_DIM);
+  if (budget > 0) buf_addf(&b, " (%d%%)", (int)(100.0 * (double)ctx / budget));
+  if (nmsgs) buf_addf(&b, "  %d messages", nmsgs);
+  buf_addc(&b, '\n');
+
+  if (!fs->ptok) {
+    buf_adds(&b, "no request yet; the numbers appear after the first turn\n");
+    buf_adds(&b, C_RST);
+    fwrite(b.p, 1, b.n, stderr);
+    fflush(stderr);
+    buf_free(&b);
+    return;
+  }
+
+  /* cache: the last request's hit rate and the dollars it actually cost */
+  double ch = 100.0 * (double)fs->last_cached / (double)fs->ptok;
+  buf_adds(&b, "last request ");
+  buf_adds(&b, C_RST);
+  buf_addf(&b, "%ld cached / %ld in  (%.0f%%)  $%.4f\n", fs->last_cached,
+           fs->ptok, ch, fs->last_cost);
+
+  /* next request: scale the last request's cost by the size ratio. If nothing
+     changed since the last turn the ratio is 1 and this is the last cost. */
+  buf_adds(&b, "next request ");
+  buf_adds(&b, C_RST);
+  buf_addf(&b, "~%ld in  ~$%.4f  (the last request's rate, same prefix)\n",
+           ctx, fs->last_cost);
+
+  /* what-if: compact now. Tokens scale with content bytes dropped. */
+  if (pv && pv->turns > 0 && pv->total_bytes > 0) {
+    double keep = 1.0 - (double)pv->dropped_bytes / (double)pv->total_bytes;
+    long after = (long)((double)ctx * keep);
+    double cost_after = fs->last_cost * ((double)after / (double)fs->ptok);
+    double save = fs->last_cost - cost_after;
+    buf_adds(&b, "compact now ");
+    buf_adds(&b, C_RST);
+    buf_addf(&b, "drop %d turn%s, %ld -> %ld (%.0f%%), ~$%.4f "
+                 "(saves ~$%.4f)\n",
+             pv->turns, pv->turns == 1 ? "" : "s", ctx, after,
+             100.0 * (double)after / (double)budget, cost_after, save);
+  } else {
+    buf_adds(&b, "compact now ");
+    buf_adds(&b, C_RST);
+    buf_adds(&b, "nothing droppable\n");
+  }
+
+  buf_adds(&b, C_RST);
+  fwrite(b.p, 1, b.n, stderr);
+  fflush(stderr);
+  buf_free(&b);
+}

@@ -5,21 +5,29 @@
 
 #include <stddef.h>
 
+#include "ctx.h"
+
 /* Everything the footer reports, accumulated over the session. */
 typedef struct {
   long in, out, reason, cached; /* session totals, summed over requests */
   long ctx, ptok;               /* last prompt size (ctx == ptok; kept named) */
   long last_cached;             /* cached tokens in the last request */
-  double cost;                  /* USD, as the API reported it */
+  double cost;                  /* USD, session total */
+  double last_cost;             /* USD, the last request alone */
   double ttft, tok_s;           /* last turn */
   long turn_out;
   int cancelled;
   int reqs, calls;              /* this session's requests and tool runs */
-  int evict_events;             /* turns dropped by eviction, count of turns */
+  int evict_events;             /* whole turns dropped by eviction, session total */
 } FooterStats;
 
 /* The footer on its own lines (one-shot mode, piped stdin). */
 void footer_put(const FooterStats *fs);
+
+/* /context: the context bar against the budget, the last request's cache and
+   cost, and a what-if for compacting now. pv is ctx_preview_evict()'s result
+   for the current array (or NULL). */
+void context_report(const FooterStats *fs, int nmsgs, const CtxEvictPreview *pv);
 
 /* Prompt on the current row, footer underneath it. */
 void draw_prompt(const FooterStats *fs);

@@ -99,3 +99,35 @@ long ctx_watermark(void) {
   }
   return val;
 }
+
+CtxEvictPreview ctx_preview_evict(const Msg *msgs, int n, long prompt_tokens,
+                                  long high, long low, int min_keep) {
+  CtxEvictPreview p = {0};
+  if (n <= 0) return p;
+  if (low > high) low = high;
+  p.total_bytes = content_bytes((Msg *)msgs, 0, n);
+
+  /* Turn boundaries are the "user" messages; eviction drops [u0,u1),
+     [u1,u2), ... from the oldest end, never touching msgs[0]. Walk the
+     boundaries against a non-mutating copy of the numbering: no pointer
+     shift, no double counting. */
+  int turns = 0;
+  for (int i = 0; i < n; i++)
+    if (!strcmp(msgs[i].role, "user")) turns++;
+
+  long total = p.total_bytes, remaining = prompt_tokens;
+  int start = next_turn_start((Msg *)msgs, n, 1); /* first droppable turn */
+  while (remaining > low && turns > min_keep && start < n) {
+    int end = next_turn_start((Msg *)msgs, n, start + 1);
+    long tb = content_bytes((Msg *)msgs, start, end);
+    if (total > 0 && tb > 0)
+      remaining -= (long)((double)prompt_tokens * tb / total);
+    if (tb <= 0) remaining--;
+    total -= tb;
+    p.dropped_bytes += tb;
+    p.turns++;
+    turns--;
+    start = end; /* the next turn now begins where this one ended */
+  }
+  return p;
+}
