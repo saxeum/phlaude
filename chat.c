@@ -476,7 +476,11 @@ int main(int argc, char **argv) {
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) die("curl_global_init failed");
   api_init(base, key, quiet);
   if (want_panes && panes_init()) {
-    g_ui = 0; /* the pane view owns its own layout; keep the plain prompt */
+    /* The pane view only takes over reasoning and tool output; the
+       conversation pane keeps its own layout, so the pinned footer and its
+       prompt stay. g_ui stays set for that; the editor loop below steps out
+       of raw mode (gated on panes_active()) so the terminal's own cooked
+       line editor reads input. */
     atexit(panes_close);
   }
 
@@ -537,10 +541,17 @@ int main(int argc, char **argv) {
       }
 
       ptrdiff_t r;
-      if (g_ui) {
+      if (g_ui && !panes_active()) {
+        /* In a pane view the terminal owns the keyboard: read cooked lines
+           (Up/Down history and ESC are off, ^C still cancels a command). */
         r = read_line_ui(&line, &cap, &g_foot); /* no escape junk to strip */
       } else {
+        errno = 0;
         r = getline(&line, &cap, stdin);
+        /* A resize (SIGWINCH) interrupts the blocked read: on EINTR loop
+           back, where draw_prompt() re-homes the pinned footer at the new
+           height instead of treating the signal as EOF. */
+        if (r < 0 && errno == EINTR) continue;
         if (r > 0) {
           while (r && (line[r - 1] == '\n' || line[r - 1] == '\r')) line[--r] = 0;
           sanitize_line(line);

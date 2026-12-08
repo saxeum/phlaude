@@ -26,18 +26,21 @@ Each pane runs a shell `cat` reading a FIFO; chat holds the write end.
   `bash.c` (`echo_filtered`), replacing the terminal echo.
 
 The split is made from the *original* pane id (`herdr pane split --pane <id>`,
-which leaves focus in the conversation pane). The transcript stays the
-terminal's normal scrollback; the panes are the only thing chat draws itself, so
-native search, copy, `script` and piping all keep working.
+which leaves focus in the conversation pane). The conversation pane keeps its
+own layout: the pinned bottom-bar footer and its prompt are drawn there as
+usual (`status_init`/`draw_prompt`), and the transcript stays the terminal's
+normal scrollback. Reasoning and tool output are the only things routed to the
+side panes, so native search, copy, `script` and piping all keep working.
 
 ## Interaction model
 
-While panes are up, chat steps out of raw mode (`tty.c` guards `tty_cbreak`
-and `key_poll` on `panes_active()`) and reads **whole cooked lines**. The pane
-view owns the layout, so chat must not also drive the cursor. The cost is the
-in-chat line editor: Up/Down history and ESC-to-interrupt are unavailable in
-this mode. `^C` still cancels a running command, because the SIGINT handler is
-installed regardless of raw mode.
+The side panes carry reasoning and tool output only; they do not own the
+conversation pane's layout, so the footer stays pinned there. What chat gives
+up is the raw-mode keyboard: `tty.c` guards `tty_cbreak` and `key_poll` on
+`panes_active()`, and the editor loop reads **whole cooked lines** instead. The
+cost is the in-chat line editor: Up/Down history and ESC-to-interrupt are
+unavailable in this mode. `^C` still cancels a running command, because the
+SIGINT handler is installed regardless of raw mode.
 
 ## Lifetime
 
