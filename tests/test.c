@@ -226,8 +226,16 @@ static void test_bash_args(void) {
   CHECK(a.async_ms == 500);
   bash_args_free(&a);
 
-  /* no command: refuse rather than run an empty line */
+  /* no command: refuse rather than run an empty line. description was still
+     allocated, so the caller must free it (this leaks under ASAN otherwise). */
   CHECK(!parse_bash_args("{\"description\":\"no command\"}", &a));
+  CHECK(a.description != NULL);
+  bash_args_free(&a);
+
+  /* malformed JSON: nothing parsed, and nothing to free */
+  BashArgs b = {0};
+  CHECK(!parse_bash_args("not json at all", &b));
+  bash_args_free(&b);
 }
 
 static void test_log_summary(void) {

@@ -119,7 +119,7 @@ static int run_tool_turn(Msg *m) {
     if (t->args.n) jdec(&decoded, t->args.p, t->args.n);
 
     buf result = {0};
-    BashArgs a;
+    BashArgs a = {0};
     if (interrupted || g_cancel) {
       interrupted = 1;
       buf_adds(&result, "[skipped: interrupted by user]\n");
@@ -150,9 +150,10 @@ static int run_tool_turn(Msg *m) {
       }
       fflush(stderr);
       if (run_bash(a.command, a.async_ms, logpath, &result)) interrupted = 1;
-      bash_args_free(&a);
     }
 
+    bash_args_free(&a); /* frees whatever parse_bash_args allocated,
+                           on every path, including a refusal */
     if (!result.p) buf_adds(&result, "(no output)\n");
     cap_result(&result);
     Msg *tm = push_msg("tool");

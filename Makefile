@@ -29,9 +29,17 @@ test: tests/test.c $(filter-out chat.o,$(OBJ))
 	  $(filter-out chat.o,$(OBJ)) $(LDLIBS)
 	./tests/test
 
+# Same suite under ASAN/UBSAN: turns a silent leak (e.g. a tool-arg buffer not
+# freed on the refusal path) into a test failure.
+test-asan: tests/test.c
+	$(CC) -O1 -g -w -fsanitize=address,undefined $(CPPFLAGS) \
+	  -o tests/test-asan tests/test.c \
+	  $(filter-out chat.c chat.o,$(SRC)) $(LDLIBS)
+	ASAN_OPTIONS=detect_leaks=1 ./tests/test-asan
+
 clean:
-	rm -f chat chat-debug tests/test *.o src/*.o *.d src/*.d tests/*.d
+	rm -f chat chat-debug tests/test tests/test-asan *.o src/*.o *.d src/*.d tests/*.d
 
 -include $(OBJ:.o=.d)
 
-.PHONY: native debug test clean
+.PHONY: native debug test test-asan clean

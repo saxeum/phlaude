@@ -63,8 +63,6 @@ size_t take_cols(const char *s, size_t n, size_t maxcols) {
   return i;
 }
 
-static int g_cbreak;
-static struct termios g_tio;
 volatile sig_atomic_t g_cancel;
 
 void tty_restore(void) {
