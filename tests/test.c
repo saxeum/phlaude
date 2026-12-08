@@ -647,6 +647,7 @@ static void test_git_parse(void) {
   git_parse("# branch.oid 3d493ea\n# branch.head split-modules\n", &g);
   CHECK(g.valid == 1); /* headers alone: a clean repo on a branch */
   CHECK_STR(g.branch, "split-modules");
+  CHECK_STR(g.oid, "3d493ea"); /* short HEAD, always recorded */
   CHECK(!g.detached && !g.ahead && !g.behind);
 
   /* a full dirty repo */
@@ -663,6 +664,7 @@ static void test_git_parse(void) {
   CHECK(g.valid == 1);
   CHECK_STR(g.branch, "main");
   CHECK(g.ahead == 2 && g.behind == 1);
+  CHECK_STR(g.oid, "abc1234");
   CHECK(g.staged == 2);    /* M. and MM */
   CHECK(g.modified == 2);  /* .M and MM */
   CHECK(g.untracked == 1);
@@ -673,7 +675,14 @@ static void test_git_parse(void) {
             &g);
   CHECK(g.detached == 1);
   CHECK_STR(g.branch, "0badc0f");
+  CHECK_STR(g.oid, "0badc0f");
   CHECK(g.valid == 1);
+
+  /* unborn HEAD: no commit yet, so no short oid to show */
+  git_parse("# branch.oid (initial)\n# branch.head main\n", &g);
+  CHECK(g.valid == 1);
+  CHECK_STR(g.branch, "main");
+  CHECK(g.oid[0] == 0);
 
   /* moved-in-worktree-only (.T, no index change) and rename "2 R." line */
   git_parse("1 .T N... 100644 100644 100644 aaa bbb f\n"
@@ -691,14 +700,40 @@ static void test_git_render(void) {
 
   g.valid = 1;
   snprintf(g.branch, sizeof g.branch, "main");
+  snprintf(g.oid, sizeof g.oid, "abc1234");
   g.ahead = 2; g.behind = 1; g.staged = 3; g.modified = 1;
   g.untracked = 4; g.conflicted = 1;
   git_render(&b, &g);
   CHECK(strstr(b.p, "on ") && strstr(b.p, "main"));
+  CHECK(strstr(b.p, "main abc1234")); /* branch then short oid */
+  CHECK(strstr(b.p, "abc1234*"));     /* and the dirty star right after */
   CHECK(strstr(b.p, "\xe2\x86\x91""2"));
   CHECK(strstr(b.p, "\xe2\x86\x93""1"));
   CHECK(strstr(b.p, "+3") && strstr(b.p, "~1") &&
         strstr(b.p, "?4") && strstr(b.p, "!1"));
+
+  /* a clean repo on a branch: oid shown, no star, no counts */
+  buf_free(&b);
+  b = (buf){0};
+  g = (GitInfo){0};
+  g.valid = 1;
+  snprintf(g.branch, sizeof g.branch, "main");
+  snprintf(g.oid, sizeof g.oid, "abc1234");
+  git_render(&b, &g);
+  CHECK(strstr(b.p, "main abc1234"));
+  CHECK(!strchr(b.p, '*'));
+
+  /* detached: the branch slot already holds the oid, so no duplicate, no star */
+  buf_free(&b);
+  b = (buf){0};
+  g = (GitInfo){0};
+  g.valid = 1;
+  snprintf(g.branch, sizeof g.branch, "0badc0f");
+  snprintf(g.oid, sizeof g.oid, "0badc0f");
+  g.detached = 1;
+  git_render(&b, &g);
+  CHECK(strstr(b.p, "on 0badc0f"));
+  CHECK(!strstr(b.p, "0badc0f 0badc0f"));
   buf_free(&b);
 }
 

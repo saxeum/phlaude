@@ -39,10 +39,17 @@ static void parse_header(const char *line, size_t len, GitInfo *g) {
   } else if (len >= ol && !strncmp(line, oid, ol)) {
     size_t n = len - ol;
     while (n && (line[ol + n - 1] == '\n' || line[ol + n - 1] == '\r')) n--;
-    if (n >= 7 && (g->detached || !g->branch[0])) {
-      /* short oid when detached, or as a fallback if head was missing */
-      memcpy(g->branch, line + ol, 7);
-      g->branch[7] = 0;
+    /* Always record the short HEAD commit: it pins the footer to the exact
+       revision even on a branch. "(initial)" means an unborn HEAD (no commit):
+       leave oid empty and let branch render alone. */
+    if (n >= 7 && strncmp(line + ol, "(initial)", 9)) {
+      memcpy(g->oid, line + ol, 7);
+      g->oid[7] = 0;
+      /* detached: the oid *is* the head label, so it fills the branch slot */
+      if (g->detached || !g->branch[0]) {
+        memcpy(g->branch, line + ol, 7);
+        g->branch[7] = 0;
+      }
     }
   }
 }
@@ -123,6 +130,18 @@ void git_render(buf *b, const GitInfo *g) {
   buf_adds(b, g->branch[0] ? g->branch : "?");
   buf_adds(b, C_RST);
   buf_adds(b, C_DIM);
+  /* Pin the exact revision: the short oid after the branch. Detached already
+     reads as the oid, so skip it there. A "*" flags anything uncommitted —
+     staged, worktree, untracked or conflicted — the one-glance dirty bit. */
+  if (!g->detached && g->oid[0]) {
+    buf_addc(b, ' ');
+    buf_adds(b, g->oid);
+  }
+  if (g->staged || g->modified || g->untracked || g->conflicted) {
+    buf_adds(b, C_WARN);
+    buf_addc(b, '*');
+    buf_adds(b, C_DIM);
+  }
   if (g->ahead) buf_addf(b, " \xe2\x86\x91%d", g->ahead);
   if (g->behind) buf_addf(b, " \xe2\x86\x93%d", g->behind);
   buf_adds(b, C_RST);
