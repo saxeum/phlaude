@@ -1,6 +1,7 @@
 /* chat.c -- minimal, fast CLI chat agent.
  *
- * One model (deepseek-flash), one tool (bash), no permission checks.
+ * One model (deepseek/deepseek-v4.1-flash on OpenRouter), one tool (bash),
+ * no permission checks.
  * Everything the model thinks, calls, and receives is echoed live:
  *   stdout : assistant text, and the tool's output as it happens
  *   stderr : reasoning, the command, timing, usage, exit status, log path
@@ -38,13 +39,17 @@
 
 #include <curl/curl.h>
 
-#define MODEL "deepseek-flash"
-#define DEFAULT_BASE "https://api.deepseek.com/v1"
+#define MODEL_ID "deepseek/deepseek-v4.1-flash" /* OpenRouter id */
+#define MODEL_NAME "deepseek-v4.1-flash"        /* shown in the footer */
+#define DEFAULT_BASE "https://openrouter.ai/api/v1"
+#define KEY_NAME "OPENROUTER_API_KEY"
 #define MAX_TOOL_CALLS 16
 #define MAX_ITER 64
 #define HEAD_LINES 400
 #define TAIL_LINES 400
-#define MAX_PART (200 * 1024) /* bytes returned per head/tail segment */
+#define MAX_PART (200 * 1024)  /* bytes per head/tail segment */
+#define MAX_RESULT (64 * 1024) /* bytes of tool output kept in one message */
+#define HIST_TOOL_BUDGET (256 * 1024) /* bytes of tool output kept in history */
 #define ASYNC_DEFAULT_MS 120000L
 
 static const char *TOOL_DESC =
@@ -100,11 +105,21 @@ static void buf_addc(buf *b, char c) {
 
 static void buf_addf(buf *b, const char *fmt, ...) {
   char tmp[512];
-  va_list ap;
+  va_list ap, ap2;
   va_start(ap, fmt);
+  va_copy(ap2, ap);
   int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
   va_end(ap);
-  if (n > 0) buf_add(b, tmp, (size_t)n < sizeof tmp ? (size_t)n : sizeof tmp - 1);
+  if (n < 0) { va_end(ap2); return; }
+  if ((size_t)n < sizeof tmp) {
+    va_end(ap2);
+    buf_add(b, tmp, (size_t)n);
+    return;
+  }
+  buf_reserve(b, (size_t)n); /* grew the buffer: now it fits */
+  vsnprintf(b->p + b->n, (size_t)n + 1, fmt, ap2);
+  b->n += (size_t)n;
+  va_end(ap2);
 }
 
 static void buf_free(buf *b) {
@@ -235,6 +250,12 @@ static const char *jfield(const char *j, const char *pat, const char **val, size
   return end;
 }
 
+static double jdbl(const char *j, const char *pat, double dflt) {
+  const char *p = strstr(j, pat);
+  if (!p) return dflt;
+  return strtod(p + strlen(pat), NULL);
+}
+
 static long jnum(const char *j, const char *pat, long dflt) {
   const char *p = strstr(j, pat);
   if (!p) return dflt;
@@ -269,6 +290,19 @@ static int g_ui = 0;  /* stdin+stdout+stderr are all terminals: draw the bar */
 #define C_TOOL (g_tty ? "\033[1;36m" : "")
 #define C_ERR (g_tty ? "\033[1;31m" : "")
 #define C_USER (g_tty ? "\033[1;32m" : "")
+/* Thinking gets a register nothing else uses: grey italic, indented. Dim on
+   its own would collide with the harness's own meta lines (footer, timings). */
+#define C_THINK (g_tty ? "\033[2m\033[3m\033[38;5;244m" : "")
+#define C_THINK_H (g_tty ? "\033[2m\033[38;5;246m" : "")
+
+/* Terminal width in columns; the footer and the thinking block both wrap
+   against it. 80/100 are only fallbacks for a pipe. */
+static int term_width(void) {
+  int width = g_tty ? 80 : 100;
+  struct winsize ws;
+  if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40) width = (int)ws.ws_col;
+  return width;
+}
 
 /* ---------------------------------------------------------------- terminal */
 
@@ -287,8 +321,15 @@ static void on_sigint(int sig) {
   g_cancel = 1;
 }
 
-/* Non-canonical, no echo: a lone ESC reaches us without a newline. */
+/* Non-canonical, no echo: a lone ESC reaches us without a newline. The
+   SIGINT handler goes in either way, so ^C stops the turn instead of the
+   process when stdin is a pipe. */
 static void tty_cbreak(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_sigint;
+  sigaction(SIGINT, &sa, NULL);
+
   if (g_cbreak || !isatty(0)) return;
   if (tcgetattr(0, &g_tio) < 0) return;
   struct termios t = g_tio;
@@ -296,10 +337,6 @@ static void tty_cbreak(void) {
   t.c_cc[VMIN] = 1;
   t.c_cc[VTIME] = 0;
   if (tcsetattr(0, TCSAFLUSH, &t) == 0) g_cbreak = 1;
-  struct sigaction sa;
-  memset(&sa, 0, sizeof sa);
-  sa.sa_handler = on_sigint;
-  sigaction(SIGINT, &sa, NULL);
 }
 
 static void tty_cooked(void) {
@@ -307,7 +344,9 @@ static void tty_cooked(void) {
   signal(SIGINT, SIG_DFL);
 }
 
-/* Consume one pending key, if any. ESC sets *esc. Returns 1 if consumed. */
+/* Consume one pending key, if any. ESC sets *esc. Returns 1 if consumed.
+   During a turn the keyboard is a single control: typeahead is discarded, so
+   a stray key cannot leak into the next prompt. */
 static int key_poll(int timeout_ms, int *esc) {
   if (!isatty(0)) return 0;
   struct pollfd p;
@@ -370,8 +409,11 @@ typedef struct {
   buf line;    /* partial SSE line */
   buf raw;     /* non-SSE response body */
   long ptok, ctok, rtok, cached;
+  double cost;
   int have_usage;
-  int have_content, have_reasoning, need_nl;
+  int have_content, have_reasoning, need_nl, overflow, thinking_open;
+  int tcol, tindent; /* thinking: current column, and "indent not yet written" */
+  buf tword;         /* thinking: the word being collected for wrapping */
   double t0, t_first, t_last;
   int done;
 } Stream;
@@ -381,6 +423,7 @@ static void stream_free(Stream *st) {
   buf_free(&st->reasoning);
   buf_free(&st->line);
   buf_free(&st->raw);
+  buf_free(&st->tword);
   for (int i = 0; i < st->ntc; i++) {
     free(st->tc[i].id);
     free(st->tc[i].name);
@@ -395,15 +438,80 @@ static CURLM *g_multi;
 static buf g_body;
 static const char *g_quiet_reasoning;
 
+/* Thinking is displayed at a two-column hanging indent, wrapped to the
+   terminal ourselves: the terminal's own wrap would put continuation lines
+   back at column 0 and the block would lose its edge. */
+static void think_indent(Stream *st) {
+  if (!st->tindent) return;
+  fputs("  ", stderr);
+  st->tcol = 2;
+  st->tindent = 0;
+}
+
+static void think_word(Stream *st, int width) {
+  if (!st->tword.n) return;
+  int room = width - 2;
+  if (room < 20) room = 20;
+  if (st->tcol > 2 && st->tcol + (int)st->tword.n > room) {
+    fputc('\n', stderr);
+    st->tindent = 1;
+    st->tcol = 0;
+  }
+  think_indent(st);
+  fwrite(st->tword.p, 1, st->tword.n, stderr);
+  st->tcol += (int)st->tword.n;
+  st->tword.n = 0;
+}
+
+static void think_put(Stream *st, const char *s, size_t n) {
+  int width = term_width();
+  for (size_t i = 0; i < n; i++) {
+    char c = s[i];
+    if (c == '\n') {
+      think_word(st, width);
+      fputc('\n', stderr);
+      st->tindent = 1; /* indent written when the line has something on it */
+      st->tcol = 0;
+    } else if (c == ' ' || c == '\t') {
+      think_word(st, width);
+      if (!st->tindent && st->tcol < width - 1) {
+        fputc(' ', stderr);
+        st->tcol++;
+      }
+    } else {
+      if (st->tword.n > 4096) think_word(st, width); /* unbroken token */
+      buf_addc(&st->tword, c);
+    }
+  }
+}
+
+/* End the thinking block: finish the line and put the terminal's colour back,
+   so grey italic cannot leak into the answer or the tool's own output. */
+static void thinking_close(Stream *st) {
+  if (!st->thinking_open) return;
+  think_word(st, term_width());
+  fputc('\n', stderr);
+  fputs(C_RST, stderr);
+  fflush(stderr);
+  st->thinking_open = 0;
+  st->need_nl = 0;
+}
+
 static void show_reasoning(Stream *st, const char *v, size_t n) {
   if (g_quiet_reasoning) return;
   if (!st->have_reasoning) {
     st->have_reasoning = 1;
-    fprintf(stderr, "%s\n[thinking] %s", C_DIM, C_RST);
+    fputs(C_THINK_H, stderr);
+    fputs("  thinking", stderr);
+    fputs(C_RST, stderr);
+    fputc('\n', stderr);
+    fputs(C_THINK, stderr);
+    st->thinking_open = 1;
+    st->tindent = 1;
   }
   size_t prev = st->reasoning.n;
   jdec(&st->reasoning, v, n);
-  fwrite(st->reasoning.p + prev, 1, st->reasoning.n - prev, stderr);
+  think_put(st, st->reasoning.p + prev, st->reasoning.n - prev);
   fflush(stderr);
   st->need_nl = 1;
 }
@@ -413,7 +521,11 @@ static void handle_chunk(Stream *st, const char *j) {
   size_t n;
   st->t_last = now_s();
 
-  if (jfield(j, "\"reasoning_content\":", &v, &n)) show_reasoning(st, v, n);
+  /* DeepSeek's own field is reasoning_content; OpenRouter normalises the same
+     stream to "reasoning". */
+  if (jfield(j, "\"reasoning_content\":", &v, &n) ||
+      jfield(j, "\"reasoning\":", &v, &n))
+    show_reasoning(st, v, n);
 
   if (jfield(j, "\"content\":", &v, &n)) {
     size_t prev = st->content.n;
@@ -421,35 +533,56 @@ static void handle_chunk(Stream *st, const char *j) {
     if (st->content.n > prev) {
       if (!st->have_content) {
         st->have_content = 1;
-        if (st->have_reasoning && !g_quiet_reasoning) fputc('\n', stderr);
-        st->need_nl = 0;
+        thinking_close(st);
       }
       fwrite(st->content.p + prev, 1, st->content.n - prev, stdout);
       fflush(stdout);
     }
   }
 
+  /* A single delta may carry several calls: walk every "index" and read
+     id/name/arguments out of that call's own slice of the delta. */
   const char *tc = strstr(j, "\"tool_calls\":");
   if (tc) {
-    int idx = 0;
+    const char *end = j + strlen(j);
     const char *ip = strstr(tc, "\"index\":");
-    if (ip) idx = (int)strtol(ip + 8, NULL, 10);
-    if (idx < 0) idx = 0;
-    if (idx >= MAX_TOOL_CALLS) idx = MAX_TOOL_CALLS - 1;
-    while (st->ntc <= idx) memset(&st->tc[st->ntc++], 0, sizeof(ToolCall));
-    ToolCall *t = &st->tc[idx];
+    for (;;) {
+      int idx = 0;
+      const char *seg_end;
+      if (ip) {
+        idx = (int)strtol(ip + 8, NULL, 10);
+        const char *next = strstr(ip + 8, "\"index\":");
+        seg_end = next ? next : end;
+      } else {
+        seg_end = end; /* no index at all: the whole delta is one call */
+      }
 
-    if (!t->id && jfield(tc, "\"id\":", &v, &n)) {
-      buf b = {0};
-      jdec(&b, v, n);
-      t->id = b.p ? b.p : xstrdup("");
+      if (idx < 0) idx = 0;
+      if (idx >= MAX_TOOL_CALLS) {
+        st->overflow = 1;
+        return;
+      }
+      while (st->ntc <= idx) memset(&st->tc[st->ntc++], 0, sizeof(ToolCall));
+      ToolCall *t = &st->tc[idx];
+
+      char *seg = strndup(ip ? ip : tc, (size_t)(seg_end - (ip ? ip : tc)));
+      if (!seg) die("out of memory");
+      if (!t->id && jfield(seg, "\"id\":", &v, &n)) {
+        buf b = {0};
+        jdec(&b, v, n);
+        t->id = b.p ? b.p : xstrdup("");
+      }
+      if (!t->name && jfield(seg, "\"name\":", &v, &n)) {
+        buf b = {0};
+        jdec(&b, v, n);
+        t->name = b.p ? b.p : xstrdup("");
+      }
+      if (jfield(seg, "\"arguments\":", &v, &n)) buf_add(&t->args, v, n);
+      free(seg);
+
+      if (!ip || !strstr(ip + 8, "\"index\":")) break;
+      ip = strstr(ip + 8, "\"index\":");
     }
-    if (!t->name && jfield(tc, "\"name\":", &v, &n)) {
-      buf b = {0};
-      jdec(&b, v, n);
-      t->name = b.p ? b.p : xstrdup("");
-    }
-    if (jfield(tc, "\"arguments\":", &v, &n)) buf_add(&t->args, v, n);
   }
 
   if (jfield(j, "\"finish_reason\":", &v, &n)) {
@@ -466,6 +599,7 @@ static void handle_chunk(Stream *st, const char *j) {
     st->ctok = jnum(u, "\"completion_tokens\":", st->ctok);
     st->rtok = jnum(u, "\"reasoning_tokens\":", st->rtok);
     st->cached = jnum(u, "\"cached_tokens\":", st->cached);
+    st->cost = jdbl(u, "\"cost\":", st->cost);
   }
 }
 
@@ -507,11 +641,31 @@ static size_t sse_write(char *ptr, size_t sz, size_t nm, void *ud) {
   return sz * nm;
 }
 
+static void trim_history(void) {
+  size_t total = 0;
+  for (int i = 0; i < g_nmsg; i++)
+    if (!strcmp(g_msg[i].role, "tool") && g_msg[i].content)
+      total += strlen(g_msg[i].content);
+  if (total <= HIST_TOOL_BUDGET) return;
+
+  /* Oldest first, keeping the two most recent results intact. */
+  for (int i = 0; i < g_nmsg && total > HIST_TOOL_BUDGET; i++) {
+    if (strcmp(g_msg[i].role, "tool") || !g_msg[i].content) continue;
+    if (i >= g_nmsg - 2) continue;
+    size_t n = strlen(g_msg[i].content);
+    total -= n;
+    free(g_msg[i].content);
+    g_msg[i].content = xstrdup("[earlier output elided to keep the context small]");
+    total += strlen(g_msg[i].content);
+  }
+}
+
 static int stream_request(Stream *st) {
+  trim_history();
   g_body.n = 0;
   if (g_body.p) g_body.p[0] = 0;
 
-  buf_adds(&g_body, "{\"model\":\"" MODEL "\",\"stream\":true,"
+  buf_adds(&g_body, "{\"model\":\"" MODEL_ID "\",\"stream\":true,"
                     "\"stream_options\":{\"include_usage\":true},\"messages\":[");
   for (int i = 0; i < g_nmsg; i++) {
     Msg *m = &g_msg[i];
@@ -526,11 +680,8 @@ static int stream_request(Stream *st) {
     } else {
       buf_adds(&g_body, ",\"content\":null");
     }
-    if (m->reasoning && *m->reasoning) {
-      buf_adds(&g_body, ",\"reasoning_content\":\"");
-      json_escape(&g_body, m->reasoning, strlen(m->reasoning));
-      buf_addc(&g_body, '"');
-    }
+    /* reasoning_content is never sent back: the API rejects it in input,
+       and where it is accepted it doubles the input token count. */
     if (m->tcs && m->ntc) {
       buf_adds(&g_body, ",\"tool_calls\":[");
       for (int k = 0; k < m->ntc; k++) {
@@ -623,6 +774,15 @@ static int stream_request(Stream *st) {
   curl_easy_getinfo(g_curl, CURLINFO_RESPONSE_CODE, &http);
 
   if (mc != CURLM_OK) return -1;
+  {
+    const char *errm = "\"error\":";
+    if (st->raw.p && strstr(st->raw.p, errm)) {
+      /* an error body, whether or not the status said so */
+      if (http == 200) ewf(C_ERR, "[http 200 with error]\n");
+      if (st->raw.n) fprintf(stderr, "%s\n", st->raw.p);
+      return -1;
+    }
+  }
   if (http != 200) {
     ewf(C_ERR, "[http %ld]\n", http);
     if (st->raw.n) fprintf(stderr, "%s\n", st->raw.p);
@@ -672,10 +832,63 @@ static const char *log_dir(void) {
   return path;
 }
 
-/* Copy [from,to) of a log into out, echoing nothing (already shown live). */
-static void emit_range(int fd, off_t from, off_t to, buf *out) {
-  if (to <= from) return;
-  if (lseek(fd, from, SEEK_SET) < 0) return;
+/* Commands left running past their deadline. Their status is collected
+   rather than discarded, so a background job that exits is reported. */
+typedef struct {
+  pid_t pid;
+  char *log;
+} BgJob;
+
+static BgJob g_bg[64];
+static int g_nbg;
+
+static void remember_background(pid_t pid, const char *log) {
+  if (g_nbg == (int)(sizeof g_bg / sizeof g_bg[0])) {
+    /* full: drop the oldest, which stays findable through its log path */
+    free(g_bg[0].log);
+    memmove(g_bg, g_bg + 1, sizeof(BgJob) * (size_t)(g_nbg - 1));
+    g_nbg--;
+  }
+  g_bg[g_nbg].pid = pid;
+  g_bg[g_nbg].log = xstrdup(log);
+  g_nbg++;
+}
+
+/* Collect any finished background job; report it on stderr. */
+static void reap_background(void) {
+  for (int i = 0; i < g_nbg; i++) {
+    int status = 0;
+    pid_t r = waitpid(g_bg[i].pid, &status, WNOHANG);
+    if (r == 0) continue; /* still running */
+    if (r == g_bg[i].pid) {
+      int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+      ewf(C_DIM, "[background %d finished, exit %d | log %s]\n", (int)g_bg[i].pid,
+          code, g_bg[i].log);
+    }
+    free(g_bg[i].log);
+    memmove(g_bg + i, g_bg + i + 1, sizeof(BgJob) * (size_t)(g_nbg - i - 1));
+    g_nbg--;
+    i--;
+  }
+}
+
+/* Cap one tool result: head and tail kept, middle elided. */
+static void cap_result(buf *out) {
+  if (out->n <= MAX_RESULT) return;
+  buf t = {0};
+  size_t head = MAX_RESULT / 2, tail = MAX_RESULT / 2;
+  buf_add(&t, out->p, head);
+  buf_addf(&t, "\n[%zu bytes omitted from this result; read the log file]\n",
+           out->n - head - tail);
+  buf_add(&t, out->p + out->n - tail, tail);
+  buf_free(out);
+  *out = t;
+}
+
+/* Copy [from,to) of a log into out. Returns 1 if the part was cut short. */
+static int emit_range(int fd, off_t from, off_t to, buf *out) {
+  if (to <= from) return 0;
+  if (lseek(fd, from, SEEK_SET) < 0) return 0;
   char b[65536];
   size_t written = 0;
   off_t left = to - from;
@@ -687,79 +900,143 @@ static void emit_range(int fd, off_t from, off_t to, buf *out) {
     if (written + keep > MAX_PART) {
       keep = MAX_PART - written;
       buf_add(out, b, keep);
-      buf_adds(out, "\n[part truncated; read the log file]\n");
-      return;
+      return 1;
     }
     buf_add(out, b, keep);
     written += keep;
     left -= r;
   }
-  if (out->n && out->p[out->n - 1] != '\n') buf_addc(out, '\n');
+  return 0;
 }
 
-/* First 400 and last 400 lines of the log, plus the log path. Returns lines. */
-static long log_summary(int fd, const char *path, buf *out) {
-  struct stat sb;
-  off_t size = fstat(fd, &sb) == 0 ? sb.st_size : 0;
-  if (size <= 0) return 0;
-
-  off_t ring[TAIL_LINES];
-  int rn = 0, ri = 0;
-  long total = 0;
-  off_t line_start = 0, head_end = -1, pos = 0;
+/* Offset just past the HEAD_LINES-th newline: one short forward read. */
+static off_t head_end_of(int fd, off_t size) {
+  if (lseek(fd, 0, SEEK_SET) < 0) return size;
   char b[65536];
+  long seen = 0;
+  off_t pos = 0;
   ssize_t r;
-
-  if (lseek(fd, 0, SEEK_SET) < 0) return 0;
   while ((r = read(fd, b, sizeof b)) > 0) {
     for (ssize_t i = 0; i < r; i++) {
       if (b[i] != '\n') continue;
-      total++;
-      if (total == HEAD_LINES) head_end = pos + i + 1;
-      ring[ri] = line_start;
-      ri = (ri + 1) % TAIL_LINES;
-      if (rn < TAIL_LINES) rn++;
-      line_start = pos + i + 1;
+      if (++seen == HEAD_LINES) return pos + i + 1;
     }
     pos += r;
   }
-  if (line_start < size) { /* final line without a newline */
-    total++;
-    if (total == HEAD_LINES) head_end = size;
-    ring[ri] = line_start;
-    ri = (ri + 1) % TAIL_LINES;
-    if (rn < TAIL_LINES) rn++;
-  }
-  if (!total) return 0;
+  return size;
+}
 
-  off_t tail_start = 0;
-  if (rn) tail_start = (rn < TAIL_LINES) ? ring[0] : ring[ri];
+/* Offset where the last TAIL_LINES lines begin: read backwards from EOF. */
+static off_t tail_start_of(int fd, off_t size) {
+  char b[32768];
+  long seen = 0;
+  off_t end = size;
+  while (end > 0) {
+    off_t from = end > (off_t)sizeof b ? end - sizeof b : 0;
+    size_t want = (size_t)(end - from);
+    if (pread(fd, b, want, from) != (ssize_t)want) return 0;
+    for (size_t i = want; i-- > 0;) {
+      if (b[i] != '\n') continue;
+      if (++seen > TAIL_LINES) return from + (off_t)i + 1;
+    }
+    end = from;
+  }
+  return 0;
+}
+
+/* First HEAD_LINES and last TAIL_LINES lines of the log, in out. total is the
+   line count taken while the output was drained, so this never re-reads the
+   whole file. Returns the line count. */
+static long log_summary(int fd, const char *path, buf *out, long nl) {
+  struct stat sb;
+  if (fstat(fd, &sb) != 0) return 0;
+  off_t size = sb.st_size;
+  if (size <= 0) return 0;
+
+  long total = nl;
+  char last;
+  if (pread(fd, &last, 1, size - 1) == 1 && last != '\n') total++; /* partial last line */
+  if (total <= 0) return 0;
 
   if (total <= HEAD_LINES + TAIL_LINES) {
-    emit_range(fd, 0, size, out);
-  } else {
-    emit_range(fd, 0, head_end, out);
-    buf_addf(out, "[... %ld lines omitted; full log: %s]\n",
-             total - HEAD_LINES - TAIL_LINES, path);
-    emit_range(fd, tail_start, size, out);
+    if (emit_range(fd, 0, size, out)) buf_adds(out, "\n[truncated; read the log file]\n");
+    if (out->n && out->p[out->n - 1] != '\n') buf_addc(out, '\n');
+    return total;
   }
+
+  off_t head_end = head_end_of(fd, size);
+  off_t tail_start = tail_start_of(fd, size);
+  if (emit_range(fd, 0, head_end, out)) buf_adds(out, "[truncated]\n");
+  if (out->n && out->p[out->n - 1] != '\n') buf_addc(out, '\n');
+  buf_addf(out, "[... %ld lines omitted; full log: %s]\n",
+           total - HEAD_LINES - TAIL_LINES, path);
+  if (emit_range(fd, tail_start, size, out)) buf_adds(out, "[truncated]\n");
+  if (out->n && out->p[out->n - 1] != '\n') buf_addc(out, '\n');
   return total;
 }
 
-static void drain_to(int fd, char *b, size_t bn) {
+/* Live echo of command output. Escape sequences are dropped: a file that
+   prints one should not be able to retitle the terminal or write to the
+   clipboard (OSC 52). The log keeps the raw bytes for the model. */
+typedef struct {
+  int state; /* 0 plain, 1 after ESC, 2 CSI, 3 OSC */
+} EchoFilter;
+
+static void echo_filtered(EchoFilter *f, const char *s, size_t n) {
+  buf o = {0};
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    switch (f->state) {
+      case 1: /* ESC seen */
+        if (c == '[') f->state = 2;
+        else if (c == ']') f->state = 3;
+        else f->state = 0;
+        continue;
+      case 2: /* CSI: ends at a byte in @..~ */
+        if (c >= '@' && c <= '~') f->state = 0;
+        continue;
+      case 3: /* OSC: ends at BEL or ESC \ */
+        if (c == 0x07) f->state = 0;
+        else if (c == 0x1b) f->state = 4;
+        continue;
+      case 4: /* inside OSC, saw ESC: BEL-terminated or ST */
+        f->state = (c == '\\') ? 0 : 3;
+        continue;
+      default:
+        break;
+    }
+    if (c == 0x1b) {
+      f->state = 1;
+      continue;
+    }
+    if (c == '\n' || c == '\t' || c == '\r' || (c >= 0x20 && c != 0x7f)) {
+      buf_addc(&o, (char)c);
+    }
+  }
+  if (o.n) (void)!write(1, o.p, o.n);
+  buf_free(&o);
+}
+
+/* Copy new log bytes to stdout, counting newlines on the way. */
+static void drain_to(int fd, char *b, size_t bn, long *nl, EchoFilter *ef) {
   if (fd < 0) return;
   ssize_t r;
-  while ((r = read(fd, b, bn)) > 0) (void)!write(1, b, (size_t)r);
+  while ((r = read(fd, b, bn)) > 0) {
+    for (ssize_t i = 0; i < r; i++)
+      if (b[i] == '\n') (*nl)++;
+    echo_filtered(ef, b, (size_t)r);
+  }
 }
 
 /* Run cmd; echo its output live, collect head/tail into out. */
 static int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
-  int logfd = open(logpath, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+  int logfd = open(logpath, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_LARGEFILE,
+                   0600);
   if (logfd < 0) {
     buf_addf(out, "[chat: cannot create log %s: %s]\n", logpath, strerror(errno));
     return 0;
   }
-  while (waitpid(-1, NULL, WNOHANG) > 0) {} /* reap earlier background jobs */
+  reap_background();
 
   double t0 = now_s();
   pid_t pid = fork();
@@ -778,14 +1055,17 @@ static int run_bash(const char *cmd, long async_ms, const char *logpath, buf *ou
     buf_addf(out, "[chat: fork failed: %s]\n", strerror(errno));
     return 0;
   }
+  setpgid(pid, pid); /* also here: ESC can arrive before the child runs */
 
-  int fd = open(logpath, O_RDONLY | O_CLOEXEC);
+  int fd = open(logpath, O_RDONLY | O_CLOEXEC | O_LARGEFILE);
   char b[65536];
+  EchoFilter ef = {0};
   int status = 0, alive = 1, interrupted = 0;
+  long nl = 0;
   double deadline = async_ms > 0 ? t0 + (double)async_ms / 1000.0 : 0.0;
 
   for (;;) {
-    drain_to(fd, b, sizeof b);
+    drain_to(fd, b, sizeof b, &nl, &ef);
     int esc = 0;
     if (key_poll(0, &esc) && esc) g_cancel = 1;
     if (g_cancel) {
@@ -793,7 +1073,7 @@ static int run_bash(const char *cmd, long async_ms, const char *logpath, buf *ou
       break;
     }
     if (waitpid(pid, &status, WNOHANG) == pid) {
-      drain_to(fd, b, sizeof b);
+      drain_to(fd, b, sizeof b, &nl, &ef);
       alive = 0;
       break;
     }
@@ -807,7 +1087,7 @@ static int run_bash(const char *cmd, long async_ms, const char *logpath, buf *ou
 
   long ms = (long)((now_s() - t0) * 1000.0);
   if (interrupted) {
-    kill(-pid, SIGTERM);
+    if (kill(-pid, SIGTERM) != 0) kill(pid, SIGTERM);
     int done = 0;
     for (int i = 0; i < 100 && !done; i++) {
       if (waitpid(pid, &status, WNOHANG) == pid) done = 1;
@@ -817,12 +1097,13 @@ static int run_bash(const char *cmd, long async_ms, const char *logpath, buf *ou
       }
     }
     if (!done) {
-      kill(-pid, SIGKILL);
+      if (kill(-pid, SIGKILL) != 0) kill(pid, SIGKILL);
       while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     }
+    drain_to(fd, b, sizeof b, &nl, &ef);
     buf_addf(out, "[interrupted by user after %ldms: killed process group %d]\n",
              ms, (int)pid);
-    if (fd >= 0) log_summary(fd, logpath, out);
+    if (fd >= 0) log_summary(fd, logpath, out, nl);
     buf_addf(out, "[log: %s]\n", logpath);
     ewf(C_ERR, "[interrupted: killed %d after %ldms]\n", (int)pid, ms);
     if (fd >= 0) close(fd);
@@ -834,11 +1115,12 @@ static int run_bash(const char *cmd, long async_ms, const char *logpath, buf *ou
     buf_addf(out, "[still running after %ldms: pid %d, log %s]\n", ms, (int)pid,
              logpath);
     buf_addf(out, "[inspect: tail -n 100 %s | stop: kill %d]\n", logpath, (int)pid);
-    if (fd >= 0) log_summary(fd, logpath, out);
+    if (fd >= 0) log_summary(fd, logpath, out, nl);
+    remember_background(pid, logpath);
     ewf(C_DIM, "[still running: pid %d | log %s]\n", (int)pid, logpath);
   } else {
     int code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-    long lines = fd >= 0 ? log_summary(fd, logpath, out) : 0;
+    long lines = fd >= 0 ? log_summary(fd, logpath, out, nl) : 0;
     if (!out->n) buf_adds(out, "(no output)\n");
     buf_addf(out, "[exit %d in %ldms, %ld lines, log %s]\n", code, ms, lines,
              logpath);
@@ -861,22 +1143,11 @@ typedef struct {
 /* Session counters for the footer. */
 static struct {
   long in, out, reason, cached, ctx; /* tokens; ctx = last prompt size */
-  double cost;
+  double cost; /* USD, as reported by the API's usage.cost */
   double ttft, tok_s;
   long turn_out;
   int cancelled;
 } g_foot;
-
-/* deepseek-flash list price, USD per 1M tokens (api-docs.deepseek.com):
-   cache hit 0.003, cache miss 0.15, output 0.6 off-peak; peak doubles.
-   Peak = 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri. */
-static int utc_peak(void) {
-  time_t t = time(NULL);
-  struct tm tm;
-  gmtime_r(&t, &tm);
-  if (tm.tm_wday == 0 || tm.tm_wday == 6) return 0;
-  return (tm.tm_hour >= 1 && tm.tm_hour < 4) || (tm.tm_hour >= 6 && tm.tm_hour < 10);
-}
 
 static void foot_add_usage(Stream *st) {
   g_foot.in += st->ptok;
@@ -884,10 +1155,8 @@ static void foot_add_usage(Stream *st) {
   g_foot.reason += st->rtok;
   g_foot.cached += st->cached;
   g_foot.ctx = st->ptok;
-  double k = utc_peak() ? 2.0 : 1.0;
-  double miss = (double)(st->ptok - st->cached);
-  g_foot.cost += k * (miss * 0.15 + (double)st->cached * 0.003 +
-                      (double)st->ctok * 0.6) / 1e6;
+  g_foot.cost += st->cost; /* OpenRouter bills across many providers; it
+                              reports what the request actually cost */
 }
 
 /* A live tool run returns 1 if the user pressed ESC. */
@@ -925,9 +1194,11 @@ static int run_tool_turn(Msg *m) {
       free(a.description);
     }
 
+    if (!result.p) buf_adds(&result, "(no output)\n");
+    cap_result(&result);
     Msg *tm = push_msg("tool");
     tm->tool_call_id = t->id ? xstrdup(t->id) : xstrdup("");
-    tm->content = result.p ? result.p : xstrdup("(no output)\n");
+    tm->content = result.p;
     buf_free(&decoded);
   }
   return interrupted;
@@ -951,10 +1222,8 @@ static int agent_turn(TurnStats *ts) {
     ts->rtok += st.rtok;
     ts->cached += st.cached;
     if (!ts->ttft && st.t_first) ts->ttft = st.t_first - st.t0;
-    if (st.need_nl) {
-      fputc('\n', stderr);
-      st.need_nl = 0;
-    }
+    if (st.need_nl) st.need_nl = 0;
+    thinking_close(&st);
 
     if (rc == -2) {
       /* keep what the model had said, unless a tool call was in flight */
@@ -971,6 +1240,21 @@ static int agent_turn(TurnStats *ts) {
       return -2;
     }
     if (rc != 0) {
+      stream_free(&st);
+      ts->elapsed = now_s() - ts->t0;
+      return -1;
+    }
+    if (st.overflow) {
+      ewf(C_ERR, "[too many tool calls in one response (max %d)]\n", MAX_TOOL_CALLS);
+      stream_free(&st);
+      ts->elapsed = now_s() - ts->t0;
+      return -1;
+    }
+    if (st.ntc == 0 && (!st.content.p || !*st.content.p)) {
+      /* Nothing to show and nothing to call: pushing this would put a
+         contentless assistant message in the history for the next request. */
+      ewf(C_ERR, "[empty response]\n");
+      if (st.raw.n) fprintf(stderr, "%s\n", st.raw.p);
       stream_free(&st);
       ts->elapsed = now_s() - ts->t0;
       return -1;
@@ -1009,10 +1293,6 @@ static int agent_turn(TurnStats *ts) {
 
     if (!ntc) {
       stream_free(&st);
-      if (!m->content || !*m->content) {
-        ewf(C_ERR, "[empty response]\n");
-        return -1;
-      }
       ts->elapsed = now_s() - ts->t0;
       return 0;
     }
@@ -1078,13 +1358,6 @@ static void tok_str(buf *b, long n) {
   }
 }
 
-static int term_width(void) {
-  int width = g_tty ? 80 : 100;
-  struct winsize ws;
-  if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40) width = (int)ws.ws_col;
-  return width;
-}
-
 /* cwd with $HOME written as ~; a long path loses its head, not its tail */
 static void cwd_str(buf *b, size_t maxcols) {
   static char cwd[4096];
@@ -1138,7 +1411,7 @@ static void footer_text(buf *b) {
   if (g_foot.cost < 0.01) buf_addf(b, " $%.4f", g_foot.cost);
   else buf_addf(b, " $%.3f", g_foot.cost);
   buf_addf(b, " %.1f%%/1.0M", 100.0 * (double)g_foot.ctx / 1048576.0);
-  buf_adds(b, " (auto)  " MODEL " ");
+  buf_adds(b, " (auto)  " MODEL_NAME " ");
   if (g_foot.cancelled) {
     buf_adds(b, C_ERR);
     buf_adds(b, "\xe2\x80\xa2");
@@ -1150,11 +1423,11 @@ static void footer_text(buf *b) {
   buf_addc(b, '\n');
 
   /* line 3: last turn's speed */
-  if (g_foot.ttft > 0) {
-    buf_addf(b, "TTFT %.2fs \xc2\xb7 %.1f tok/s", g_foot.ttft, g_foot.tok_s);
-  } else {
-    buf_adds(b, "TTFT \xe2\x80\x94 \xc2\xb7 \xe2\x80\x94 tok/s");
-  }
+  if (g_foot.ttft > 0) buf_addf(b, "TTFT %.2fs", g_foot.ttft);
+  else buf_adds(b, "TTFT \xe2\x80\x94");
+  buf_adds(b, " \xc2\xb7 ");
+  if (g_foot.tok_s > 0) buf_addf(b, "%.1f tok/s", g_foot.tok_s);
+  else buf_adds(b, "\xe2\x80\x94 tok/s");
   buf_addf(b, " (%ld tok)", g_foot.turn_out);
   if (g_foot.cancelled) buf_adds(b, " \xc2\xb7 cancelled");
   eol(b);
@@ -1186,6 +1459,60 @@ static void draw_prompt(void) {
   buf_adds(&b, C_USER);
   buf_adds(&b, "> ");
   buf_adds(&b, C_RST);
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
+}
+
+/* Drop escape sequences and control bytes from a line of input: an arrow key
+   echoed by the terminal must never become part of a user message. */
+static void sanitize_line(char *s) {
+  size_t w = 0;
+  int state = 0; /* 0 plain, 1 after ESC, 2 CSI, 3 OSC, 4 OSC+ESC */
+  for (size_t i = 0; s[i]; i++) {
+    unsigned char c = (unsigned char)s[i];
+    switch (state) {
+      case 1:
+        state = (c == '[') ? 2 : (c == ']') ? 3 : 0;
+        continue;
+      case 2:
+        if (c >= '@' && c <= '~') state = 0;
+        continue;
+      case 3:
+        state = (c == 0x07) ? 0 : (c == 0x1b) ? 4 : 3;
+        continue;
+      case 4:
+        state = (c == '\\') ? 0 : 3;
+        continue;
+      default:
+        break;
+    }
+    if (c == 0x1b) { state = 1; continue; }
+    if (c == '\t' || c >= 0x20) s[w++] = (char)c;
+  }
+  s[w] = 0;
+}
+
+/* Wipe the rows the prompt occupied and reprint the cleaned line, so the
+   footer never lingers and escape junk never reaches the transcript. Text is
+   NULL when the line was empty: just clear and let the next prompt be drawn.
+   The cursor sits one row below the prompt by now (the tty echoed the
+   newline), plus whatever rows the typed line wrapped to. */
+static void prompt_done(const char *text) {
+  int width = term_width();
+  size_t cols = 2 + (text ? disp_cols(text, strlen(text)) : 0);
+  int rows = width > 0 ? (int)(cols / (size_t)width) : 0;
+  buf b = {0};
+  buf_addc(&b, '\r');
+  buf_addf(&b, "\033[%dA", rows + 1);
+  buf_adds(&b, "\033[J");
+  if (text) {
+    buf_adds(&b, C_USER);
+    buf_adds(&b, "> ");
+    buf_adds(&b, C_RST);
+    buf_adds(&b, text);
+    buf_addc(&b, '\n');
+  }
   fflush(stdout);
   (void)!write(1, b.p, b.n);
   buf_free(&b);
@@ -1261,26 +1588,53 @@ int main(int argc, char **argv) {
   int quiet = 0, one_shot = 0;
   buf prompt = {0};
   for (int i = 1; i < argc; i++) {
-    if (!strcmp(argv[i], "-q") || !strcmp(argv[i], "--quiet")) quiet = 1;
-    else {
+    const char *a = argv[i];
+    if (!strcmp(a, "-h") || !strcmp(a, "--help")) {
+      fprintf(stdout,
+              "usage: chat [-q] [prompt ...]\n"
+              "\n"
+              "  no arguments   interactive session (/reset, /exit)\n"
+              "  prompt ...     one-shot: run the turn and exit\n"
+              "  -q, --quiet    hide the model's reasoning\n"
+              "\n"
+              "ESC interrupts a turn and returns to the prompt.\n"
+              "Model: " MODEL_NAME " via OpenRouter. Key: $" KEY_NAME
+              " or ~/.env.\n"
+              "Commands run unsandboxed as you; output goes to "
+              "%s/<pid>-<n>.log (kept, never pruned).\n",
+              log_dir());
+      curl_global_cleanup();
+      return 0;
+    } else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) {
+      quiet = 1;
+    } else if (!strcmp(a, "--")) {
+      for (i++; i < argc; i++) {
+        if (prompt.n) buf_addc(&prompt, ' ');
+        buf_adds(&prompt, argv[i]);
+      }
+      one_shot = prompt.n > 0;
+      break;
+    } else if (a[0] == '-' && a[1]) {
+      die("unknown option %s (try --help)", a);
+    } else {
       if (prompt.n) buf_addc(&prompt, ' ');
-      buf_adds(&prompt, argv[i]);
+      buf_adds(&prompt, a);
       one_shot = 1;
     }
   }
   g_quiet_reasoning = quiet ? "" : NULL;
 
-  const char *key = getenv("DEEPSEEK_API_KEY");
+  const char *key = getenv(KEY_NAME);
   char *keybuf = NULL;
   if (!key || !*key) {
     const char *home = getenv("HOME");
     char path[4096];
     snprintf(path, sizeof path, "%s/.env", home ? home : ".");
-    keybuf = env_file_get(path, "DEEPSEEK_API_KEY");
-    if (!keybuf) die("DEEPSEEK_API_KEY not set and not found in %s", path);
+    keybuf = env_file_get(path, KEY_NAME);
+    if (!keybuf) die("%s not set and not found in %s", KEY_NAME, path);
     key = keybuf;
   }
-  const char *base = getenv("DEEPSEEK_API_BASE");
+  const char *base = getenv("OPENROUTER_API_BASE");
   if (!base || !*base) base = DEFAULT_BASE;
 
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) die("curl_global_init failed");
@@ -1313,7 +1667,7 @@ int main(int argc, char **argv) {
   memset(&ts, 0, sizeof ts);
 
   if (one_shot) {
-    ewf(C_DIM, "[%s via %s | tool: bash]\n", MODEL, base);
+    ewf(C_DIM, "[%s via %s | tool: bash]\n", MODEL_ID, base);
     Msg *m = push_msg("user");
     m->content = prompt.p;
     prompt = (buf){0};
@@ -1323,14 +1677,15 @@ int main(int argc, char **argv) {
     tty_cooked();
     g_foot.ttft = ts.ttft;
     g_foot.turn_out = ts.ctok;
-    g_foot.tok_s = ts.gen > 0 ? (double)ts.ctok / ts.gen : 0.0;
+    g_foot.tok_s = ts.gen > 0.05 ? (double)ts.ctok / ts.gen : 0.0;
     g_foot.cancelled = rc == -2;
     footer_put();
-    rc = rc ? 1 : 0;
+    rc = rc == -2 ? 130 : (rc ? 1 : 0);
   } else {
     char *line = NULL;
     size_t cap = 0;
     for (;;) {
+      reap_background();
       if (g_ui) draw_prompt();
       else if (isatty(0)) {
         fprintf(stdout, "%s> %s", C_USER, C_RST);
@@ -1338,20 +1693,11 @@ int main(int argc, char **argv) {
       }
 
       ssize_t r = getline(&line, &cap, stdin);
-      if (g_ui) { /* the cursor dropped onto the footer: erase it all */
-        fputs("\r\033[J", stdout);
-        fflush(stdout);
-      }
       if (r <= 0) break;
       while (r && (line[r - 1] == '\n' || line[r - 1] == '\r')) line[--r] = 0;
-      /* an ESC pressed while idle lands in the input buffer: drop it */
-      {
-        size_t w = 0;
-        for (size_t i = 0; i < (size_t)r; i++)
-          if (line[i] != '\x1b') line[w++] = line[i];
-        line[w] = 0;
-        r = (ssize_t)w;
-      }
+      sanitize_line(line);
+      r = (ssize_t)strlen(line);
+      if (g_ui) prompt_done(r ? line : NULL);
       if (!r) continue;
       if (!strcmp(line, "/exit") || !strcmp(line, "/quit") || !strcmp(line, "exit"))
         break;
@@ -1386,8 +1732,9 @@ int main(int argc, char **argv) {
       tty_cooked();
       g_foot.ttft = ts.ttft;
       g_foot.turn_out = ts.ctok;
-      g_foot.tok_s = ts.gen > 0 ? (double)ts.ctok / ts.gen : 0.0;
+      g_foot.tok_s = ts.gen > 0.05 ? (double)ts.ctok / ts.gen : 0.0;
       g_foot.cancelled = tres == -2;
+      if (tres == -1) rc = 1;
       if (!g_ui) footer_put();
     }
     free(line);
@@ -1395,5 +1742,5 @@ int main(int argc, char **argv) {
 
   curl_easy_cleanup(g_curl);
   curl_global_cleanup();
-  return rc ? 1 : 0;
+  return rc; /* 0 ok, 1 error, 130 interrupted (one-shot) */
 }
