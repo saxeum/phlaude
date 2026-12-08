@@ -25,6 +25,30 @@ small" is quietly fighting "keep latency and cost down".
 There is also a one-line leak next to this code (see below) worth fixing in
 the same pass.
 
+## What the wire actually looks like (measured)
+
+Dumped the request bodies from a scripted session (`CHAT_DUMP` scratch build).
+
+- **The request array is already append-only in practice.** Each request's
+  JSON is a byte-identical prefix-extension of the previous one; the only
+  divergence is where the `messages` array closes to append new turns
+  (`],"tools":[...`). Common-prefix share grows 44% -> 73% over four turns.
+  So the *common* case does not churn the cache.
+- **`trim_history()` only fires when tool output exceeds 256 KB total.** In a
+  normal session it never runs. When it does (forced with an 8 KB budget),
+  the prefix collapses from ~70% to 2-6%: the rewrite of an early tool
+  result invalidates everything after it. So the cache-churn worry is real
+  but *conditional* on the budget being crossed.
+- **Fixed per-request overhead is ~1.6 KB:** system prompt 601 B + tool
+  schema 998 B, re-sent on every request regardless of history.
+- **The system prompt is conditionally sized.** It includes the web-search
+  clause only when the `brave` helper and key are present, so enabling or
+  disabling search changes the system message — the cache key — between
+  sessions. Stable within a session, but worth knowing.
+
+Net: the append-only property is already good; the wins are (a) never break
+it when trimming, and (b) bound the tail.
+
 ## Goals
 
 - **Append-only history for anything already sent.** A message, once in a
