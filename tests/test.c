@@ -288,9 +288,14 @@ static void test_cap_result(void) {
   buf_adds(&b, "start");
   for (size_t i = 0; i < 100 * 1024; i++) buf_addc(&b, 'x');
   buf_adds(&b, "end");
+  size_t raw = b.n;
   cap_result(&b);
-  CHECK(b.n < 70 * 1024);
+  /* MAX_RESULT is 16 KB: the kept result is near that, well under the input */
+  CHECK(b.n < 20 * 1024);
+  CHECK(b.n < raw);
+  /* head and tail both survive; the summary marks the elided middle */
   CHECK(strncmp(b.p, "start", 5) == 0);
+  CHECK(b.p[b.n - 3] == 'e' && b.p[b.n - 1] == 'd'); /* "end" */
   CHECK(strstr(b.p, "omitted from this result") != NULL);
   buf_free(&b);
 }

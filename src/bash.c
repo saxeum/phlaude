@@ -17,7 +17,8 @@
 
 /* Upper bound on what one command may put into the conversation. */
 #define MAX_PART (200 * 1024)  /* bytes per head/tail segment */
-#define MAX_RESULT (64 * 1024) /* bytes of tool output kept in one message */
+#define MAX_RESULT (16 * 1024) /* bytes of tool output kept in one message;
+                                  the log file holds the rest */
 #define HEAD_LINES 400
 #define TAIL_LINES 400
 #define ASYNC_DEFAULT_MS 120000L
