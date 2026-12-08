@@ -259,7 +259,7 @@ int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
   int fd = open(logpath, O_RDONLY | O_CLOEXEC | O_LARGEFILE);
   char b[65536];
   int ef = 0;
-  int status = 0, alive = 1, interrupted = 0;
+  int status = 0, alive = 1, interrupted = 0, stopped = 0;
   long nl = 0;
   double deadline = async_ms > 0 ? t0 + (double)async_ms / 1000.0 : 0.0;
 
@@ -271,22 +271,42 @@ int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
       interrupted = 1;
       break;
     }
-    if (waitpid(pid, &status, WNOHANG) == pid) {
+    /* WUNTRACED so a SIGTTIN/SIGTSTP stop (state T) is reported as a stop
+       rather than looking like the unchanged child a plain WNOHANG returns. */
+    pid_t w = waitpid(pid, &status, WNOHANG | WUNTRACED);
+    if (w == pid) {
       drain_to(fd, b, sizeof b, &nl, &ef);
+      stopped = WIFSTOPPED(status);
       alive = 0;
       break;
     }
-    if (deadline > 0 && now_s() >= deadline) break;
-    /* short waits keep the live echo snappy; long ones keep a slow command
-       from spinning the CPU */
-    long nap_ms = (now_s() - t0) < 0.25 ? 4 : 20;
-    struct timespec ts = {0, nap_ms * 1000 * 1000};
-    nanosleep(&ts, NULL);
+    if (w == -1 && errno == ECHILD) { /* reaped elsewhere: treat as done */
+      alive = 0;
+      break;
+    }
+    if (deadline > 0) {
+      double left = deadline - now_s();
+      if (left <= 0) break;
+      /* The window between the wait and the sleep is where a mid-range
+         async_after_ms used to overrun: it always slept its nap even when
+         less than a nap was left, and a SIGINT (EINTR) counted the whole
+         sleep as elapsed. Sleep the smaller of the nap and what is left, and
+         only on a full sleep. */
+      long nap_ms = (now_s() - t0) < 0.25 ? 4 : 20;
+      double want = nap_ms < left * 1000.0 ? nap_ms : left * 1000.0;
+      struct timespec ts = {0, (long)(want * 1e6)};
+      if (nanosleep(&ts, NULL) < 0 && errno == EINTR) continue;
+    } else {
+      long nap_ms = (now_s() - t0) < 0.25 ? 4 : 20;
+      struct timespec ts = {0, nap_ms * 1000 * 1000};
+      nanosleep(&ts, NULL);
+    }
   }
 
   long ms = (long)((now_s() - t0) * 1000.0);
   if (interrupted) {
     if (kill(-pid, SIGTERM) != 0) kill(pid, SIGTERM);
+    kill(pid, SIGCONT); /* the group may be stopped; a pending TERM needs it */
     int done = 0;
     for (int i = 0; i < 100 && !done; i++) {
       if (waitpid(pid, &status, WNOHANG) == pid) done = 1;
@@ -309,6 +329,27 @@ int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
     fflush(stdout);
     fflush(stderr);
     return 1;
+  }
+  if (stopped) {
+    /* A command that reads the terminal it inherited gets SIGTTIN-stopped
+       (state T). WNOHANG reports it as unchanged, so a naive poll would spin
+       on it forever and ESC, swallowed by the pane view, could not end it.
+       Kill it and hand the model a clear line. */
+    if (kill(-pid, SIGKILL) != 0) kill(pid, SIGKILL);
+    kill(pid, SIGCONT);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    alive = 0;
+    drain_to(fd, b, sizeof b, &nl, &ef);
+    if (fd >= 0) log_summary(fd, logpath, out, nl);
+    if (!out->n) buf_adds(out, "(no output)\n");
+    buf_addf(out, "[stopped: pid %d was waiting on the terminal; killed "
+                  "after %ldms, log %s]\n", (int)pid, ms, logpath);
+    ewf(C_ERR, "[stopped: killed %d (waiting on the terminal) after %ldms]\n",
+        (int)pid, ms);
+    if (fd >= 0) close(fd);
+    fflush(stdout);
+    fflush(stderr);
+    return 0;
   }
   if (alive) {
     buf_addf(out, "[still running after %ldms: pid %d, log %s]\n", ms, (int)pid,

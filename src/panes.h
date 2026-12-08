@@ -17,7 +17,14 @@ int panes_init(void);
 /* Tear the panes down (registered with atexit by the caller). */
 void panes_close(void);
 
+/* 1 while the panes are up: the prompt reads whole cooked lines. */
 int panes_active(void);
+
+/* 1 only at the prompt, where the pane view gives the terminal's own line
+   editor the keyboard. During a turn it is 0, so chat reads raw keys and ESC
+   and ^C can still cancel a running tool. */
+int panes_prompt(void);
+void panes_prompt_set(int on);
 
 void panes_tool(const char *s, size_t n);
 void panes_think(const char *s, size_t n);

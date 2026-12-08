@@ -479,9 +479,10 @@ int main(int argc, char **argv) {
   if (want_panes && panes_init()) {
     /* The pane view only takes over reasoning and tool output; the
        conversation pane keeps its own layout, so the pinned footer and its
-       prompt stay. g_ui stays set for that; the editor loop below steps out
-       of raw mode (gated on panes_active()) so the terminal's own cooked
-       line editor reads input. */
+       prompt stay. g_ui stays set for that; at the prompt the editor loop
+       steps out of raw mode (gated on panes_prompt()) so the terminal's own
+       cooked line editor reads input. A turn takes the keyboard back, so ESC
+       and ^C still cancel a running command. */
     atexit(panes_close);
   }
 
@@ -523,9 +524,11 @@ int main(int argc, char **argv) {
     m->content = prompt.p;
     prompt = (buf){0};
     g_cancel = 0;
+    panes_prompt_set(0); /* take the keyboard for the turn */
     tty_cbreak();
     rc = agent_turn(&g_foot);
     tty_cooked();
+    panes_prompt_set(1); /* give it back to the terminal editor */
     g_foot.cancelled = rc == -2;
     footer_put(&g_foot);
     rc = rc == -2 ? 130 : (rc ? 1 : 0);
@@ -543,9 +546,11 @@ int main(int argc, char **argv) {
       }
 
       ptrdiff_t r;
-      if (g_ui && !panes_active()) {
-        /* In a pane view the terminal owns the keyboard: read cooked lines
-           (Up/Down history and ESC are off, ^C still cancels a command). */
+      if (g_ui && !panes_prompt()) {
+        /* At a prompt the pane view hands the keyboard to the terminal's own
+           line editor and reads cooked lines (Up/Down history and ESC are
+           off there). During a turn panes_prompt() is 0, so chat reads raw
+           keys and ESC/^C can cancel a wedged tool. */
         r = read_line_ui(&line, &cap, &g_foot); /* no escape junk to strip */
       } else {
         errno = 0;
@@ -585,9 +590,11 @@ int main(int argc, char **argv) {
       m->content = xstrdup(line);
       g_turn++;
       g_cancel = 0;
+      panes_prompt_set(0); /* take the keyboard back for the turn */
       tty_cbreak();
       int tres = agent_turn(&g_foot);
       tty_cooked();
+      panes_prompt_set(1); /* and yield it to the terminal editor again */
       g_foot.cancelled = tres == -2;
       if (tres == -1) rc = 1;
       if (!g_ui) footer_put(&g_foot);

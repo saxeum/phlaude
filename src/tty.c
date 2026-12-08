@@ -119,9 +119,9 @@ void tty_cbreak(void) {
     sigaction(SIGWINCH, &sw, NULL);
   }
 
-  /* With the pane view on, stdin belongs to the terminal's own line editor:
-     chat reads whole cooked lines and never competes for a keystroke. */
-  if (panes_active()) return;
+  /* A turn takes the keyboard even under --panes. ESC and ^C have to reach
+     chat mid-tool or a wedged command can never be cancelled; only the prompt
+     between turns is left cooked (the pane view reads whole lines there). */
   if (g_cbreak || !isatty(0)) return;
   if (tcgetattr(0, &g_tio) < 0) return;
   struct termios t = g_tio;
@@ -142,7 +142,7 @@ void tty_cooked(void) {
    During a turn the keyboard is a single control: typeahead is discarded, so
    a stray key cannot leak into the next prompt. */
 int key_poll(int timeout_ms, int *esc) {
-  if (panes_active() || !isatty(0)) return 0;
+  if (!isatty(0)) return 0;
   struct pollfd p;
   p.fd = 0;
   p.events = POLLIN;

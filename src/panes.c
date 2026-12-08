@@ -97,6 +97,13 @@ static int open_write(const char *fifo) {
 
 int panes_active(void) { return g_active; }
 
+/* A prompt flag the turn loop toggles: at the prompt the terminal owns the
+   line editor (cooked reads); once a turn starts, chat takes the keyboard
+   back so a wedged tool can still be interrupted. */
+static int g_prompt;
+int panes_prompt(void) { return g_active && g_prompt; }
+void panes_prompt_set(int on) { g_prompt = on; }
+
 void panes_tool(const char *s, size_t n) {
   if (g_tool_fd < 0) return;
   ssize_t w = write(g_tool_fd, s, n);
@@ -121,11 +128,14 @@ static int split(char *const from, const char *direction, const char *ratio,
   return rc;
 }
 
-/* Point a pane's shell at a FIFO: type `cat <fifo>` into it. The path is ours
-   (no spaces or metacharacters), so the shell can take it unquoted. */
+/* Point a pane's shell at a FIFO: type `/bin/cat <fifo>` into it. Past the
+   shell so the typeahead echo and job-control notices are just `$ /bin/cat ...`
+   and EOF is the only thing that ends it. Absolute path: `cat` may be a
+   shadowing function or alias in the user's rc, which would not read the FIFO. */
 static void run_cat(const char *pane, const char *fifo) {
   buf t = {0};
-  char *argv[] = {"herdr", "pane", "run", (char *)pane, "cat", (char *)fifo, NULL};
+  char *argv[] = {"herdr", "pane", "run", (char *)pane, "/bin/cat", (char *)fifo,
+                  NULL};
   herdr_capture(argv, &t);
   buf_free(&t);
 }
@@ -208,6 +218,7 @@ int panes_init(void) {
     return 0;
   }
   g_active = 1;
+  g_prompt = 1; /* the first thing after init is the prompt, not a turn */
   return 1;
 }
 
