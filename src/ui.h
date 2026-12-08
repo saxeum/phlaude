@@ -32,6 +32,15 @@ void context_report(const FooterStats *fs, int nmsgs, const CtxEvictPreview *pv)
 /* Prompt on the current row, footer underneath it. */
 void draw_prompt(const FooterStats *fs);
 
+/* Pinned status bar: reserve the bottom rows with a scroll region so the
+   transcript scrolls above a footer that stays put, then refresh the footer
+   in place. status_init() at session start, status_fini() at exit; status_refresh()
+   after each request/tool run. No-ops unless the bar is pinned. */
+void status_init(const FooterStats *fs);
+void status_fini(void);
+int status_pinned(void);
+void status_refresh(const FooterStats *fs);
+
 /* After Enter: wipe the prompt rows and reprint the line (NULL = it was
    empty). Keeps escape junk out of the transcript and redraws cleanly. */
 void prompt_done(const char *text);

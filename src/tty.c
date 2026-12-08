@@ -28,8 +28,18 @@ int g_ui = 0;  /* stdin+stdout+stderr are all terminals: draw the bar */
 int term_width(void) {
   int width = g_tty ? 80 : 100;
   struct winsize ws;
-  if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40) width = (int)ws.ws_col;
+  /* accept anything down to a usable 20 columns: the footer clips against
+     this and a wrong (too-wide) value makes it wrap into the status bar */
+  if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 20) width = (int)ws.ws_col;
   return width;
+}
+
+/* Terminal height in rows; 24 only when there is no tty to ask. */
+int term_rows(void) {
+  int rows = g_tty ? 24 : 24;
+  struct winsize ws;
+  if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_row >= 5) rows = (int)ws.ws_row;
+  return rows;
 }
 
 int utf8_locale(void) {
