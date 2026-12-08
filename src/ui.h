@@ -39,6 +39,10 @@ void draw_prompt(const FooterStats *fs);
 void status_init(const FooterStats *fs);
 void status_fini(void);
 int status_pinned(void);
+
+/* Rescan the repo state for the footer (a git fork). Call at an idle
+   boundary, not on every redraw. */
+void status_git_refresh(void);
 void status_refresh(const FooterStats *fs);
 
 /* After Enter: wipe the prompt rows and reprint the line (NULL = it was

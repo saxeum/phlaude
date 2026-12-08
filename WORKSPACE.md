@@ -175,7 +175,10 @@ Pairs with the checkpoint so the model sees exactly what changed.
 
 1. `/diff` into the bottom pane.
 2. Pre-turn checkpoint (`refs/chat/<turn>`), `/undo`.
-3. Git status in the footer.
+3. **Git status in the footer** — `src/git.c` parses `git status --porcelain=v2
+   --branch`; `git_render()` appends ` on <branch> ↑a↓b +s ~m ?u !c` to footer
+   line 1 next to the cwd. Rescanned once per prompt (and at startup), never
+   per redraw, so it is one `git` fork per idle boundary, not per repaint.
 4. Diff-as-context for the edit loop.
 5. *(later)* accept/reject diff gate.
 

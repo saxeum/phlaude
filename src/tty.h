@@ -15,6 +15,7 @@ extern volatile sig_atomic_t g_cancel; /* set by ESC or ^C during a turn */
 #define C_TOOL (g_tty ? "\033[1;36m" : "")
 #define C_ERR (g_tty ? "\033[1;31m" : "")
 #define C_USER (g_tty ? "\033[1;32m" : "")
+#define C_WARN (g_tty ? "\033[33m" : "")
 /* Thinking gets a register nothing else uses: grey italic. Dim alone would
    collide with the harness's own meta lines (footer, timings). */
 #define C_THINK (g_tty ? "\033[2m\033[3m\033[38;5;244m" : "")

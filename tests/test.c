@@ -17,6 +17,7 @@
 #include "../src/bash.h"
 #include "../src/caps.h"
 #include "../src/ctx.h"
+#include "../src/git.h"
 #include "../src/json.h"
 #include "../src/panes.h"
 #include "../src/trace.h"
@@ -639,6 +640,68 @@ static void test_pane_id(void) {
                             id, 8) < 0);
 }
 
+
+static void test_git_parse(void) {
+  /* clean, on a branch, in sync */
+  GitInfo g;
+  git_parse("# branch.oid 3d493ea\n# branch.head split-modules\n", &g);
+  CHECK(g.valid == 1); /* headers alone: a clean repo on a branch */
+  CHECK_STR(g.branch, "split-modules");
+  CHECK(!g.detached && !g.ahead && !g.behind);
+
+  /* a full dirty repo */
+  const char *p =
+      "# branch.oid abc1234def\n"
+      "# branch.head main\n"
+      "# branch.ab +2 -1\n"
+      "1 .M N... 100644 100644 100644 aaa bbb file.c\n"
+      "1 M. N... 100644 100644 100644 aaa bbb staged.c\n"
+      "1 MM N... 100644 100644 100644 aaa bbb both.c\n"
+      "? untracked.txt\n"
+      "u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.c\n";
+  git_parse(p, &g);
+  CHECK(g.valid == 1);
+  CHECK_STR(g.branch, "main");
+  CHECK(g.ahead == 2 && g.behind == 1);
+  CHECK(g.staged == 2);    /* M. and MM */
+  CHECK(g.modified == 2);  /* .M and MM */
+  CHECK(g.untracked == 1);
+  CHECK(g.conflicted == 1);
+
+  /* detached head: branch.head is "(detached)", take the oid */
+  git_parse("# branch.oid 0badc0ffee\n# branch.head (detached)\n",
+            &g);
+  CHECK(g.detached == 1);
+  CHECK_STR(g.branch, "0badc0f");
+  CHECK(g.valid == 1);
+
+  /* moved-in-worktree-only (.T, no index change) and rename "2 R." line */
+  git_parse("1 .T N... 100644 100644 100644 aaa bbb f\n"
+            "2 R. N... 100644 100644 100644 aaa bbb R100 new\told\n",
+            &g);
+  CHECK(g.valid == 1);
+  CHECK(g.staged == 1 && g.modified == 1);
+}
+
+static void test_git_render(void) {
+  GitInfo g = {0};
+  buf b = {0};
+  git_render(&b, &g); /* invalid: nothing appended */
+  CHECK(b.n == 0);
+
+  g.valid = 1;
+  snprintf(g.branch, sizeof g.branch, "main");
+  g.ahead = 2; g.behind = 1; g.staged = 3; g.modified = 1;
+  g.untracked = 4; g.conflicted = 1;
+  git_render(&b, &g);
+  CHECK(strstr(b.p, "on ") && strstr(b.p, "main"));
+  CHECK(strstr(b.p, "\xe2\x86\x91""2"));
+  CHECK(strstr(b.p, "\xe2\x86\x93""1"));
+  CHECK(strstr(b.p, "+3") && strstr(b.p, "~1") &&
+        strstr(b.p, "?4") && strstr(b.p, "!1"));
+  buf_free(&b);
+}
+
 int main(void) {
   test_buf();
   test_env_file();
@@ -661,6 +724,8 @@ int main(void) {
   test_providers_json();
   test_caps();
   test_pane_id();
+  test_git_parse();
+  test_git_render();
   test_brave_helper();
 
   if (fails) {

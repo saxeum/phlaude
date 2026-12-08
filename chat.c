@@ -475,6 +475,7 @@ int main(int argc, char **argv) {
 
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) die("curl_global_init failed");
   api_init(base, key, quiet);
+  status_git_refresh(); /* repo state for the footer: once now, refreshed per prompt */
   if (want_panes && panes_init()) {
     /* The pane view only takes over reasoning and tool output; the
        conversation pane keeps its own layout, so the pinned footer and its
@@ -534,6 +535,7 @@ int main(int argc, char **argv) {
     for (;;) {
       reap_background();
       if (g_ui) { static int inited; if (!inited) { status_init(&g_foot); inited = 1; } }
+      if (g_ui) status_git_refresh(); /* once per prompt, not per redraw */
       if (g_ui) draw_prompt(&g_foot);
       else if (isatty(0)) {
         fprintf(stdout, "%s> %s", C_USER, C_RST);
