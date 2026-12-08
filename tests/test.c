@@ -397,6 +397,21 @@ static void test_evict(void) {
 }
 
 
+static void test_ctx_budget(void) {
+  /* explicit parse: valid, empty, junk, non-positive all handled */
+  CHECK(ctx_parse_tokens("4096", 7) == 4096);
+  CHECK(ctx_parse_tokens(NULL, 7) == 7);
+  CHECK(ctx_parse_tokens("", 7) == 7);
+  CHECK(ctx_parse_tokens("abc", 7) == 7);
+  CHECK(ctx_parse_tokens("12x", 7) == 7);
+  CHECK(ctx_parse_tokens("0", 7) == 7);
+  CHECK(ctx_parse_tokens("-5", 7) == 7);
+
+  /* env override feeds ctx_budget_tokens (first call caches) */
+  setenv("CHAT_CTX_TOKENS", "8192", 1);
+  CHECK(ctx_budget_tokens() == 8192);
+}
+
 static void test_providers_json(void) {
   buf b = {0};
   providers_json(&b, "DeepInfra,Fireworks,Together");
@@ -488,6 +503,7 @@ int main(void) {
   test_log_summary();
   test_cap_result();
   test_evict();
+  test_ctx_budget();
   test_tool_schema();
   test_providers_json();
   test_pane_id();

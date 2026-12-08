@@ -1,6 +1,7 @@
 /* ctx.c -- round-aware eviction. See ctx.h for the invariant. */
 #include "ctx.h"
 
+#include <stdlib.h>
 #include <string.h>
 
 /* Index of the first "user" message at or after i, or n if there is none.
@@ -54,4 +55,22 @@ int evict_to_budget(Msg *msgs, int n, long prompt_tokens, long budget,
     turns--;
   }
   return n;
+}
+
+long ctx_parse_tokens(const char *s, long def) {
+  if (!s || !*s) return def;
+  char *end = NULL;
+  long v = strtol(s, &end, 10);
+  if (end == s || *end || v <= 0) return def;
+  return v;
+}
+
+long ctx_budget_tokens(void) {
+  static int cached;
+  static long val;
+  if (!cached) {
+    val = ctx_parse_tokens(getenv("CHAT_CTX_TOKENS"), CTX_BUDGET_TOKENS);
+    cached = 1;
+  }
+  return val;
 }

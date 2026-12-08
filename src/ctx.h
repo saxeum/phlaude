@@ -23,4 +23,13 @@
 int evict_to_budget(Msg *msgs, int n, long prompt_tokens, long budget,
                     int min_keep);
 
+/* Parse a token budget from s: a positive decimal integer wins, anything else
+   (NULL, empty, non-numeric, <= 0) falls back to def. Split out so it is unit-
+   testable without touching the environment. */
+long ctx_parse_tokens(const char *s, long def);
+
+/* The conversation token budget: $CHAT_CTX_TOKENS if set and valid, else
+   CTX_BUDGET_TOKENS. Resolved once and cached. */
+long ctx_budget_tokens(void);
+
 #endif

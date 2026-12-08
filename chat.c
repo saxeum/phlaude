@@ -216,7 +216,7 @@ static int agent_turn(FooterStats *fs) {
     st.t0 = now_s();
 
     g_nmsg = evict_to_budget(g_msgs, g_nmsg, g_last_ptok,
-                             CTX_BUDGET_TOKENS, CTX_MIN_KEEP);
+                             ctx_budget_tokens(), CTX_MIN_KEEP);
     int rc = stream_request(&st, g_msgs, g_nmsg);
     fs->reqs++;
     foot_add_usage(fs, &st);
