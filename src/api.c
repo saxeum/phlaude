@@ -123,6 +123,18 @@ void stream_free(Stream *st) {
   }
 }
 
+/* Emit whatever appending produced since prev, and close the reasoning block
+   on the first visible content. */
+static void content_emit(Stream *st, size_t prev) {
+  if (st->content.n <= prev) return;
+  if (!st->have_content) {
+    st->have_content = 1;
+    thinking_close(st);
+  }
+  fwrite(st->content.p + prev, 1, st->content.n - prev, stdout);
+  fflush(stdout);
+}
+
 static void handle_chunk(Stream *st, const char *j) {
   const char *v;
   size_t n;
@@ -134,16 +146,21 @@ static void handle_chunk(Stream *st, const char *j) {
       jfield(j, "\"reasoning\":", &v, &n))
     show_reasoning(st, v, n);
 
+  /* content is a plain string in the usual SSE delta, but it can also be an
+     array of parts ({"type":"text","text":...}) in non-streaming or multimodal
+     responses. Read both, so a real answer is never taken for an empty one. */
   if (jfield(j, "\"content\":", &v, &n)) {
     size_t prev = st->content.n;
     jdec(&st->content, v, n);
-    if (st->content.n > prev) {
-      if (!st->have_content) {
-        st->have_content = 1;
-        thinking_close(st);
-      }
-      fwrite(st->content.p + prev, 1, st->content.n - prev, stdout);
-      fflush(stdout);
+    content_emit(st, prev);
+  } else {
+    const char *cv = jkey(j, "\"content\":");
+    if (cv && *cv == '[') {
+      size_t prev = st->content.n;
+      const char *t = cv;
+      while ((t = jfield(t, "\"text\":", &v, &n)) != NULL)
+        jdec(&st->content, v, n);
+      content_emit(st, prev);
     }
   }
 

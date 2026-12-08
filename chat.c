@@ -39,6 +39,7 @@
 /* Tool output kept in the conversation before the oldest results are elided. */
 #define HIST_TOOL_BUDGET (256 * 1024)
 #define MAX_ITER 64
+#define MAX_RETRY 2  /* extra trips when a response comes back empty */
 
 static FooterStats g_foot; /* what the footer shows; accumulated here */
 
@@ -59,9 +60,11 @@ static Msg *push_msg(const char *role) {
   return m;
 }
 
+/* Drop the conversation but keep g_msgs[0], the system prompt: without it the
+   agent forgets its cwd, its tool policy and its terse-prose rule. */
 static void conv_reset(void) {
-  for (int i = 0; i < g_nmsg; i++) msg_free(&g_msgs[i]);
-  g_nmsg = 0;
+  for (int i = 1; i < g_nmsg; i++) msg_free(&g_msgs[i]);
+  g_nmsg = 1;
 }
 
 /* Keep the tool output in the conversation within a budget: the oldest
@@ -148,10 +151,22 @@ static int turn_end(FooterStats *fs, double gen, double ttft, long out, int rc) 
   return rc;
 }
 
+/* Why a 200 response carried no content and no tool call. Reads the
+   provider's own finish_reason when it gave one. */
+static const char *empty_reason(const Stream *st) {
+  const char *fr = st->finish_reason;
+  if (!*fr) return "no deltas received";
+  if (!strcmp(fr, "length")) return "hit max_tokens before any token";
+  if (!strcmp(fr, "content_filter")) return "blocked by the content filter";
+  if (!strcmp(fr, "stop")) return "the model returned nothing";
+  return fr;
+}
+
 /* Run one user turn to completion. 0 ok, -1 error, -2 interrupted. */
 static int agent_turn(FooterStats *fs) {
   double gen = 0, ttft = 0; /* generation time and first-token lag, summed */
   long out = 0;             /* tokens generated this turn */
+  int retries = 0;          /* empty-response retries this turn */
 
   for (int iter = 0; iter < MAX_ITER; iter++) {
     Stream st;
@@ -189,13 +204,42 @@ static int agent_turn(FooterStats *fs) {
       stream_free(&st);
       return turn_end(fs, gen, ttft, out, -1);
     }
+    /* A response can come back empty for reasons the provider names in
+       finish_reason: a content filter, max_tokens hit before the first token,
+       or a genuinely empty stop. Report which, then try again on a fresh
+       connection; only give up after MAX_RETRY extra trips. */
     if (st.ntc == 0 && (!st.content.p || !*st.content.p)) {
-      /* Nothing to show and nothing to call: pushing this would leave a
-         contentless assistant message in the history for the next request. */
-      ewf(C_ERR, "[empty response]\n");
+      int ratelimited = !st.have_usage;
+      ewf(C_ERR, "[empty response: %s%s]\n", empty_reason(&st),
+          ratelimited ? "; nothing billed, likely rate-limited" : "");
       if (st.raw.n) fprintf(stderr, "%s\n", st.raw.p);
       stream_free(&st);
+      if (retries < MAX_RETRY) {
+        retries++;
+        ewf(C_DIM, "[retrying %d/%d]\n", retries, MAX_RETRY);
+        iter--;              /* the retry does not consume a tool iteration */
+        struct timespec ts = {0, 700 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        continue;
+      }
       return turn_end(fs, gen, ttft, out, -1);
+    }
+
+    /* Surface any abnormal stop now, while the stream still holds it. length
+       means the answer was truncated: ask the model to continue it rather than
+       reporting a clean stop. */
+    int truncated = !strcmp(st.finish_reason, "length");
+    if (st.finish_reason[0] && strcmp(st.finish_reason, "stop") &&
+        strcmp(st.finish_reason, "tool_calls")) {
+      if (st.have_content &&
+          (!st.content.p || st.content.p[st.content.n - 1] != '\n')) {
+        /* the text was already streamed to stdout: end that line here too, so
+           the notice (and, later, the continuation) starts on its own row */
+        buf_addc(&st.content, '\n');
+        fputc('\n', stdout);
+        fflush(stdout);
+      }
+      ewf(C_ERR, "[finish_reason %s]\n", st.finish_reason);
     }
 
     Msg *m = push_msg("assistant");
@@ -218,17 +262,23 @@ static int agent_turn(FooterStats *fs) {
       fflush(stdout);
     }
 
-    if (st.finish_reason[0] && strcmp(st.finish_reason, "stop") &&
-        strcmp(st.finish_reason, "tool_calls"))
-      ewf(C_ERR, "[finish_reason %s]\n", st.finish_reason);
-
     buf_free(&st.line);
     buf_free(&st.raw);
     st.line = (buf){0};
     st.raw = (buf){0};
 
     if (!ntc) {
+      int cont = truncated && retries < MAX_RETRY;
       stream_free(&st);
+      if (cont) {
+        /* the model ran out of tokens mid-answer: ask it to finish with a
+           short user turn, which is a valid next message for the request. */
+        Msg *u = push_msg("user");
+        u->content = xstrdup("continue");
+        retries++;
+        ewf(C_DIM, "[continuing truncated response %d/%d]\n", retries, MAX_RETRY);
+        continue;
+      }
       return turn_end(fs, gen, ttft, out, 0);
     }
 

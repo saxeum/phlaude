@@ -47,6 +47,10 @@ def run(prompt="go", mode="normal", args=None, timeout=60):
     open(MODE, "w").write(mode)
     if os.path.exists(LOG):
         os.remove(LOG)
+    for tag in ("flaky", "trunc"):
+        c = "/tmp/mock_%s" % tag
+        if os.path.exists(c):
+            os.remove(c)
     if args is None:
         if os.path.exists(ARGS):
             os.remove(ARGS)
@@ -102,11 +106,53 @@ def main():
         check([c["id"] for c in calls] == ["call_a", "call_b"], "both call ids in history")
         check(len(tool_contents(body)) == 2, "both tool results returned")
 
-        # 3. an empty response is an error and does not enter the history
+        # 3. a persistently empty response is an error and does not enter history
         p = run(mode="empty")
         check(p.returncode == 1, "empty response exits 1")
         check("empty response" in p.stderr, "empty response reported")
-        check(len(requests()) == 1, "no poisoned follow-up request")
+        check(len(requests()) == 3, "empty: initial try plus two retries")
+        check(not any(m["role"] == "assistant" for m in requests()[-1]["messages"]),
+              "no contentless assistant message entered the history")
+
+        # 3b. an empty first response is retried, then succeeds
+        p = run(mode="flaky")
+        check(p.returncode == 0, "flaky turn recovers (exits 0)")
+        check("empty response" in p.stderr, "the empty attempt is reported")
+        check("retrying" in p.stderr, "the retry is announced")
+        check("recovered after retry." in p.stdout, "the retried answer is shown")
+        check(len(requests()) == 2, "flaky: exactly two requests (one retry)")
+
+        # 3c. a truncated answer (finish_reason=length) is continued
+        p = run(mode="trunc")
+        check(p.returncode == 0, "truncated turn exits 0")
+        check("finish_reason length" in p.stderr, "truncation is reported")
+        check("continuing truncated response" in p.stderr, "continuation announced")
+        check("The answer is" in p.stdout and "complete." in p.stdout,
+              "the first and continued halves are both shown")
+        check(len(requests()) == 2, "trunc: exactly two requests")
+
+        # 3d. content delivered as an array of parts is not lost
+        p = run(mode="parts")
+        check(p.returncode == 0, "parts turn exits 0")
+        check("Hello from parts." in p.stdout, "array-form content is read")
+        check("empty response" not in p.stderr, "array content not taken for empty")
+
+        # 3e. /reset clears the conversation but keeps the system prompt
+        open(MODE, "w").write("normal")
+        if os.path.exists(ARGS):
+            os.remove(ARGS)
+        if os.path.exists(LOG):
+            os.remove(LOG)
+        env = dict(os.environ, OPENROUTER_API_KEY="dummy",
+                   OPENROUTER_API_BASE="http://127.0.0.1:8787")
+        p = subprocess.run([BIN], env=env, input="hello\n/reset\nsecond\n/exit\n",
+                           capture_output=True, text=True, timeout=60)
+        check(p.returncode == 0, "reset session exits 0")
+        all_reqs = requests()
+        check(all(r["messages"][0]["role"] == "system" for r in all_reqs),
+              "system prompt survives /reset")
+        check(all(len(r["messages"]) <= 6 for r in all_reqs),
+              "reset drops the conversation")
 
         # 4. an error object behind HTTP 200 is surfaced, not ignored
         p = run(mode="err200")

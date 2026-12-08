@@ -6,6 +6,9 @@ arguments by /tmp/mock_args.json (absent = the default echo command).
     normal   one tool call, then an answer
     multi    two tool calls in a single delta (the REVIEW.md #1 defect)
     empty    a response with no content and no tool call (#2)
+    flaky    an empty first response, then a real one (retry path)
+    trunc    an answer cut off by finish_reason=length, then continued
+    parts    the answer carried as an array of content parts
     err200   HTTP 200 carrying an error object
     always   a fresh tool call until six have been made (context growth)
     slow     every chunk delayed, so ESC has something to interrupt
@@ -26,6 +29,17 @@ def mode():
         return open(MODE_FILE).read().strip()
     except FileNotFoundError:
         return "normal"
+
+
+def bump(tag):
+    """Increment and return a per-mode request counter (across threads)."""
+    path = "/tmp/mock_%s" % tag
+    n = 0
+    if os.path.exists(path):
+        n = int(open(path).read() or 0)
+    n += 1
+    open(path, "w").write(str(n))
+    return n
 
 
 def chunk(delta, finish=None, usage=None):
@@ -112,6 +126,25 @@ class Handler(BaseHTTPRequestHandler):
                               "arguments": json.dumps({"command": "echo TWO",
                                                        "description": "second"})}}]}))
             send(chunk({"content": "", "reasoning": None}, finish="tool_calls", usage=USAGE))
+        elif m == "flaky" and bump("flaky") == 1:
+            # first attempt: an empty stop, which the client should retry
+            send(chunk({"role": "assistant", "content": ""}, finish="stop", usage=USAGE))
+        elif m == "flaky":
+            send(chunk({"role": "assistant", "content": "recovered after retry."}))
+            send(chunk({"content": ""}, finish="stop", usage=USAGE))
+        elif m == "trunc" and bump("trunc") == 1:
+            # an answer cut off at max_tokens: finish_reason=length
+            send(chunk({"role": "assistant", "content": "The answer is"}))
+            send(chunk({"content": ""}, finish="length", usage=USAGE))
+        elif m == "trunc":
+            send(chunk({"role": "assistant", "content": " complete."}))
+            send(chunk({"content": ""}, finish="stop", usage=USAGE))
+        elif m == "parts":
+            # content as an array of parts, not a plain string
+            send(chunk({"role": "assistant", "content": [
+                {"type": "text", "text": "Hello "},
+                {"type": "text", "text": "from parts."}]}))
+            send(chunk({"content": ""}, finish="stop", usage=USAGE))
         elif ntool == 0:
             send(chunk({"role": "assistant", "content": None, "reasoning": ""}))
             send(chunk({"content": None, "reasoning": "Think."}))
