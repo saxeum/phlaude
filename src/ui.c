@@ -70,16 +70,23 @@ static void draw_footer_bar(const FooterStats *fs) {
   /* re-assert the region every draw: a resize changes term_rows() and the
      reserved rows must follow, and a stray region reset is repaired here */
   buf_addf(&b, "\033[1;%dr", st_tx_bottom());
-  buf_addf(&b, "\033[%d;1H", st_foot_top());
   int width = term_width();
   /* render the footer, then clip it line by line to the width */
   buf ft = {0};
   buf_adds(&ft, C_DIM);
   footer_text(&ft, fs);
+  /* Address each footer row with a CUP, never a newline: the cursor is below
+     the scroll region's bottom margin here, and a line feed there scrolls the
+     region and yanks the cursor back up to the margin (a real terminal does
+     this; so the second and third footer lines would land on the prompt row).
+     An absolute move is immune to that. */
+  int row = st_foot_top();
   for (size_t i = 0, start = 0; i <= ft.n; i++) {
     if (i < ft.n && ft.p[i] != '\n') continue;
+    buf_addf(&b, "\033[%d;1H", row);
+    buf_adds(&b, "\033[K");            /* clear the row before we write it */
     clip_line(&b, ft.p + start, i - start, width);
-    if (i < ft.n) buf_adds(&b, "\033[K\r\n"); /* clear to EOL, next row */
+    row++;
     start = i + 1;
   }
   buf_free(&ft);
