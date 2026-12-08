@@ -24,6 +24,9 @@ Each pane runs a shell `cat` reading a FIFO; chat holds the write end.
   pane instead of being drawn inline.
 - Live command output is written to the bottom pane by the echo filter in
   `bash.c` (`echo_filtered`), replacing the terminal echo.
+- Each reader is `/bin/cat` run past the pane shell (`run_cat`), so the pane
+  shows a `$ /bin/cat ...` line and shuts down on EOF; the absolute path also
+  dodges a shadowing `cat` alias/function in the user's rc.
 
 The split is made from the *original* pane id (`herdr pane split --pane <id>`,
 which leaves focus in the conversation pane). The conversation pane keeps its
@@ -35,12 +38,20 @@ side panes, so native search, copy, `script` and piping all keep working.
 ## Interaction model
 
 The side panes carry reasoning and tool output only; they do not own the
-conversation pane's layout, so the footer stays pinned there. What chat gives
-up is the raw-mode keyboard: `tty.c` guards `tty_cbreak` and `key_poll` on
-`panes_active()`, and the editor loop reads **whole cooked lines** instead. The
-cost is the in-chat line editor: Up/Down history and ESC-to-interrupt are
-unavailable in this mode. `^C` still cancels a running command, because the
-SIGINT handler is installed regardless of raw mode.
+conversation pane's layout, so the footer stays pinned there.
+
+The keyboard is handed back and forth by phase. **At the prompt** the terminal
+keeps it: the editor loop reads **whole cooked lines** (`panes_prompt()` is
+true, `tty_cbreak` yields), so the terminal's own line editing — and therefore
+Up/Down history — is what you get. That is the one thing the pane view gives
+up. **During a turn** chat takes the keyboard back (`panes_prompt()` is false,
+`tty_cbreak` and `key_poll` go live), so ESC still interrupts a running command
+and `^C` still cancels: a wedged tool is cancellable even in the pane view.
+
+A command that reads the terminal it inherited is `SIGTTIN`-stopped by the
+kernel (`state T`). `run_bash` polls with `WUNTRACED`, sees the stop, kills the
+group and reports it — instead of spinning on an unchanged child while a
+swallowed ESC could never end it.
 
 ## Lifetime
 
@@ -49,6 +60,10 @@ SIGINT handler is installed regardless of raw mode.
 - A hard kill (`kill -9`) skips `atexit`. The panes are labelled
   `chat: reasoning` and `chat: tool` so they are identifiable; close them with
   `herdr pane close <id>`. Stale FIFOs are in `/tmp/chat-panes-<pid>.<think|tool>`.
+- Teardown closes both FIFO write ends **before** it closes the panes: a pane
+  whose reader is mid-`close` then cannot leak past its window. The `cat`s
+  still running from a hard-killed session are the `/bin/cat` processes in the
+  labeled panes.
 
 ## Testing
 
