@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "api.h"
+#include "ctx.h"
 #include "tty.h"
 #include "ui.h"
 #include "util.h"
@@ -52,13 +53,42 @@ static void cwd_str(buf *b, size_t maxcols) {
   buf_free(&p);
 }
 
+/* The context fill: a bar whose width tracks ctx against the eviction budget
+   (the token ceiling the conversation is actually managed against), not the
+   raw 1M window. Green under 60%, amber approaching the budget, red at or over
+   it. A hairline glyph marks the low-water mark eviction compacts down to. */
+static void ctx_bar(buf *b, long ctx) {
+  long budget = ctx_budget_tokens();
+  long low = ctx_watermark();
+  double frac = budget > 0 ? (double)ctx / (double)budget : 0.0;
+  if (frac > 1.0) frac = 1.0;
+  const int W = 12;
+  int fill = (int)(frac * W + 0.5);
+  int mark = budget > 0 ? (int)((double)low / (double)budget * W + 0.5) : W;
+  if (mark < 0) mark = 0;
+  if (mark > W) mark = W;
+
+  const char *col = frac >= 1.0 ? C_ERR : frac >= 0.6 ? "\033[33m" : C_USER;
+  buf_adds(b, col);
+  buf_addc(b, '[');
+  for (int i = 0; i < W; i++) {
+    if (i == mark) buf_adds(b, "\xc2\xb7"); /* low-water mark */
+    else if (i < fill) buf_adds(b, "\xe2\x96\x88"); /* full block */
+    else buf_adds(b, "\xc2\xb7");
+  }
+  buf_addc(b, ']');
+  buf_adds(b, C_RST);
+  buf_adds(b, C_DIM);
+  buf_addf(b, " %ld/%ld", ctx, budget);
+}
+
 static void footer_text(buf *b, const FooterStats *fs) {
   /* line 1: working directory */
   cwd_str(b, (size_t)term_width() - 1);
   if (g_ui) buf_adds(b, "\033[K");
   buf_addc(b, '\n');
 
-  /* line 2: tokens, cache, cost, context, mode, model, state */
+  /* line 2: session totals, cache rate, cost, context bar, model, state */
   buf_adds(b, "\xe2\x86\x91");
   tok_str(b, fs->in);
   buf_adds(b, " \xe2\x86\x93");
@@ -66,12 +96,15 @@ static void footer_text(buf *b, const FooterStats *fs) {
   buf_adds(b, " R");
   tok_str(b, fs->cached);
   buf_adds(b, " CH");
-  if (fs->in) buf_addf(b, "%.1f%%", 100.0 * (double)fs->cached / (double)fs->in);
+  if (fs->in) buf_addf(b, "%.0f%%", 100.0 * (double)fs->cached / (double)fs->in);
   else buf_adds(b, "0%");
+  if (fs->ptok) buf_addf(b, " (last %.0f%%)",
+                         100.0 * (double)fs->last_cached / (double)fs->ptok);
   if (fs->cost < 0.01) buf_addf(b, " $%.4f", fs->cost);
   else buf_addf(b, " $%.3f", fs->cost);
-  buf_addf(b, " %.1f%%/1.0M", 100.0 * (double)fs->ctx / 1048576.0);
-  buf_adds(b, " (auto)  " MODEL_NAME " ");
+  buf_addc(b, ' ');
+  ctx_bar(b, fs->ctx);
+  buf_adds(b, "  " MODEL_NAME " ");
   if (fs->cancelled) {
     buf_adds(b, C_ERR);
     buf_adds(b, "\xe2\x80\xa2");
@@ -82,13 +115,18 @@ static void footer_text(buf *b, const FooterStats *fs) {
   if (g_ui) buf_adds(b, "\033[K");
   buf_addc(b, '\n');
 
-  /* line 3: last turn's speed */
+  /* line 3: last turn's speed and what happened to the context */
   if (fs->ttft > 0) buf_addf(b, "TTFT %.2fs", fs->ttft);
   else buf_adds(b, "TTFT \xe2\x80\x94");
   buf_adds(b, " \xc2\xb7 ");
   if (fs->tok_s > 0) buf_addf(b, "%.1f tok/s", fs->tok_s);
   else buf_adds(b, "\xe2\x80\x94 tok/s");
-  buf_addf(b, " (%ld tok)", fs->turn_out);
+  buf_addf(b, " \xc2\xb7 %ld tok out", fs->turn_out);
+  if (fs->reason) buf_addf(b, " (%ld think)", fs->reason);
+  if (fs->reqs) buf_addf(b, " \xc2\xb7 %d req", fs->reqs);
+  if (fs->calls) buf_addf(b, " \xc2\xb7 %d tool", fs->calls);
+  if (fs->evict_events)
+    buf_addf(b, " \xc2\xb7 compacted %dx", fs->evict_events);
   if (fs->cancelled) buf_adds(b, " \xc2\xb7 cancelled");
   if (g_ui) buf_adds(b, "\033[K");
 }

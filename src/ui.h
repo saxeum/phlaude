@@ -7,12 +7,15 @@
 
 /* Everything the footer reports, accumulated over the session. */
 typedef struct {
-  long in, out, reason, cached, ctx; /* tokens; ctx = last prompt size */
-  double cost;                       /* USD, as the API reported it */
-  double ttft, tok_s;                /* last turn */
+  long in, out, reason, cached; /* session totals, summed over requests */
+  long ctx, ptok;               /* last prompt size (ctx == ptok; kept named) */
+  long last_cached;             /* cached tokens in the last request */
+  double cost;                  /* USD, as the API reported it */
+  double ttft, tok_s;           /* last turn */
   long turn_out;
   int cancelled;
-  int reqs, calls;                   /* this session's requests and tool runs */
+  int reqs, calls;              /* this session's requests and tool runs */
+  int evict_events;             /* turns dropped by eviction, count of turns */
 } FooterStats;
 
 /* The footer on its own lines (one-shot mode, piped stdin). */

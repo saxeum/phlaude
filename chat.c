@@ -86,6 +86,8 @@ static void foot_add_usage(FooterStats *fs, Stream *st) {
   fs->reason += st->rtok;
   fs->cached += st->cached;
   fs->ctx = st->ptok;
+  fs->ptok = st->ptok;
+  fs->last_cached = st->cached;
   fs->cost += st->cost; /* OpenRouter bills across many providers; it
                               reports what the request actually cost */
 }
@@ -215,8 +217,10 @@ static int agent_turn(FooterStats *fs) {
     memset(&st, 0, sizeof st);
     st.t0 = now_s();
 
+    int before = g_nmsg;
     g_nmsg = evict_to_budget(g_msgs, g_nmsg, g_last_ptok,
-                             ctx_budget_tokens(), CTX_MIN_KEEP);
+                             ctx_budget_tokens(), ctx_watermark(), CTX_MIN_KEEP);
+    if (g_nmsg < before) fs->evict_events++; /* a compaction happened */
     int rc = stream_request(&st, g_msgs, g_nmsg);
     fs->reqs++;
     foot_add_usage(fs, &st);
@@ -385,9 +389,13 @@ int main(int argc, char **argv) {
               " or ~/.env.\n"
               "Web search: a `brave \"query\"` helper on PATH when a "
               "$BRAVE_API_KEY (env or ~/.env) is present.\n"
+              "Context: whole oldest turns are dropped at $CHAT_CTX_TOKENS "
+              "tokens\n(default 128k) down to $CHAT_CTX_WATERMARK percent of "
+              "it (default\n%d), so history stays append-only between compactions. "
+              "Providers: $CHAT_PROVIDERS.\n"
               "Commands run unsandboxed as you; output goes to "
               "%s/<pid>-<n>.log (kept, never pruned).\n",
-              log_dir());
+              CTX_WATERMARK_PCT, log_dir());
       curl_global_cleanup();
       return 0;
     } else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) {

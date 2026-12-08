@@ -25,9 +25,10 @@ static long content_bytes(Msg *msgs, int lo, int hi) {
   return b;
 }
 
-int evict_to_budget(Msg *msgs, int n, long prompt_tokens, long budget,
-                    int min_keep) {
-  if (n <= 0 || prompt_tokens <= budget) return n;
+int evict_to_budget(Msg *msgs, int n, long prompt_tokens, long high,
+                    long low, int min_keep) {
+  if (n <= 0 || prompt_tokens <= high) return n;
+  if (low > high) low = high; /* watermark never sits above the ceiling */
 
   int turns = 0;
   for (int i = 0; i < n; i++)
@@ -36,7 +37,9 @@ int evict_to_budget(Msg *msgs, int n, long prompt_tokens, long budget,
   long total_bytes = content_bytes(msgs, 0, n);
   long remaining = prompt_tokens;
 
-  while (remaining > budget && turns > min_keep) {
+  /* Drop whole turns until we reach the low-water mark, so the next turn
+     starts with headroom instead of tripping the ceiling again immediately. */
+  while (remaining > low && turns > min_keep) {
     int start = next_turn_start(msgs, n, 1); /* never drop g_msgs[0] */
     if (start >= n) break;                   /* nothing droppable */
     int end = next_turn_start(msgs, n, start + 1);
@@ -70,6 +73,28 @@ long ctx_budget_tokens(void) {
   static long val;
   if (!cached) {
     val = ctx_parse_tokens(getenv("CHAT_CTX_TOKENS"), CTX_BUDGET_TOKENS);
+    cached = 1;
+  }
+  return val;
+}
+
+long ctx_watermark_tokens(long budget, long pct) {
+  if (budget <= 0) return budget;
+  if (pct < 1) pct = 1;
+  if (pct > 100) pct = 100;
+  long w = budget / 100 * pct + (budget % 100) * pct / 100;
+  if (w < 1) w = 1;
+  return w;
+}
+
+long ctx_watermark(void) {
+  static int cached;
+  static long val;
+  if (!cached) {
+    long budget = ctx_budget_tokens();
+    const char *s = getenv("CHAT_CTX_WATERMARK");
+    long pct = ctx_parse_tokens(s, CTX_WATERMARK_PCT);
+    val = ctx_watermark_tokens(budget, pct);
     cached = 1;
   }
   return val;

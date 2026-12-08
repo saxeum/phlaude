@@ -333,7 +333,7 @@ static void test_evict(void) {
   /* under budget: array untouched */
   {
     Msg m[2] = {mk("system", "sys", 0), mk("user", "hi", 0)};
-    int n = evict_to_budget(m, 2, 10, 100, CTX_MIN_KEEP);
+    int n = evict_to_budget(m, 2, 10, 100, 100, CTX_MIN_KEEP);
     CHECK(n == 2);
     free_all(m, 2);
   }
@@ -357,7 +357,7 @@ static void test_evict(void) {
     m[n++] = mk("assistant", "a3", 0);
     CHECK(n == 8);
 
-    int kept = evict_to_budget(m, n, 1000, 10, CTX_MIN_KEEP);
+    int kept = evict_to_budget(m, n, 1000, 10, 10, CTX_MIN_KEEP);
     CHECK(kept == 5);
     CHECK_STR(m[0].role, "system"); /* pinned */
     CHECK(has_role(m, kept, "user", "u1") == 0);
@@ -390,7 +390,7 @@ static void test_evict(void) {
     m[n++] = mk("user", "u3", 0);
     m[n++] = mk("assistant", "a3", 0);
     CHECK(n == 7);
-    int kept = evict_to_budget(m, n, 999999, 1, 2);
+    int kept = evict_to_budget(m, n, 999999, 1, 1, 2);
     /* 3 turns, keep 2: exactly one turn dropped (u1+a1) */
     CHECK(kept == 5);
     CHECK(has_role(m, kept, "user", "u1") == 0);
@@ -415,6 +415,42 @@ static void test_ctx_budget(void) {
   /* env override feeds ctx_budget_tokens (first call caches) */
   setenv("CHAT_CTX_TOKENS", "8192", 1);
   CHECK(ctx_budget_tokens() == 8192);
+
+  /* watermark: a percentage below the budget, clamped to [1, budget] */
+  CHECK(ctx_watermark_tokens(1000, 70) == 700);
+  CHECK(ctx_watermark_tokens(1000, 100) == 1000);
+  CHECK(ctx_watermark_tokens(1000, 1) == 10);
+  CHECK(ctx_watermark_tokens(1000, 0) == 10);   /* clamped up to 1% */
+  CHECK(ctx_watermark_tokens(1000, 999) == 1000); /* clamped down to 100% */
+  CHECK(ctx_watermark_tokens(0, 70) == 0);
+  /* big values stay exact (no float rounding) */
+  CHECK(ctx_watermark_tokens(128 * 1024, 70) == 128 * 1024 * 70 / 100);
+}
+
+/* Eviction now triggers at the budget but drains to the watermark: once over,
+   it must drop turns until prompt_tokens <= low, not merely <= high. */
+static void test_watermark_evict(void) {
+  Msg *m = calloc(12, sizeof *m);
+  int n = 0;
+  m[n++] = mk("system", "sys", 0);
+  for (int i = 1; i <= 5; i++) {
+    char u[8], a[8];
+    snprintf(u, sizeof u, "u%d", i);
+    snprintf(a, sizeof a, "a%d", i);
+    m[n++] = mk("user", u, 0);
+    m[n++] = mk("assistant", a, 0);
+  }
+  CHECK(n == 11); /* system + 5 turns */
+  /* over the ceiling (high=100), drain to low=40: 2 turns is ~ (11-1)/5 bytes
+     each; the loop must keep going past the first drop until <= low. */
+  int kept = evict_to_budget(m, n, 200, 100, 40, 1);
+  CHECK(kept < n);
+  /* oldest turns are gone, newest kept */
+  CHECK_STR(m[0].role, "system");
+  CHECK(has_role(m, kept, "user", "u5") == 1);
+  CHECK(has_role(m, kept, "user", "u1") == 0);
+  free_all(m, kept);
+  free(m);
 }
 
 static void test_providers_json(void) {
@@ -509,6 +545,7 @@ int main(void) {
   test_cap_result();
   test_evict();
   test_ctx_budget();
+  test_watermark_evict();
   test_tool_schema();
   test_providers_json();
   test_pane_id();
