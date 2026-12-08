@@ -245,6 +245,7 @@ static int agent_turn(FooterStats *fs) {
     fs->reqs++;
     foot_add_usage(fs, &st);
     g_last_ptok = st.ptok;
+    status_refresh(fs); /* move the bar now, not only at the turn's end */
     if (st.t_first && st.t_last > st.t_first) gen += st.t_last - st.t_first;
     if (!ttft && st.t_first) ttft = st.t_first - st.t0;
     out += st.ctok;
@@ -368,6 +369,7 @@ static int agent_turn(FooterStats *fs) {
     fs->calls += ntc;
     g_iter++;
     int interrupted = run_tool_turn(m);
+    status_refresh(fs); /* the tool counter and context bar moved */
     stream_free(&st);
     if (interrupted) {
       ewf(C_ERR, "[esc: interrupted]\n");
@@ -527,6 +529,7 @@ int main(int argc, char **argv) {
     size_t cap = 0;
     for (;;) {
       reap_background();
+      if (g_ui) { static int inited; if (!inited) { status_init(&g_foot); inited = 1; } }
       if (g_ui) draw_prompt(&g_foot);
       else if (isatty(0)) {
         fprintf(stdout, "%s> %s", C_USER, C_RST);
@@ -579,6 +582,7 @@ int main(int argc, char **argv) {
     free(line);
   }
 
+  status_fini();
   hist_free();
   trace_close();
   curl_global_cleanup();

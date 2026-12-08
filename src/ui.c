@@ -12,6 +12,116 @@
 #include "ui.h"
 #include "util.h"
 
+/* ------------------------------------------------- pinned status bar
+
+   The footer is a real bottom bar: status_init() reserves the last rows with a
+   DECSTBM scroll region, so transcript output (stdout/stderr) scrolls above a
+   footer that stays put. status_refresh() repaints it in place after each
+   request and tool run, so the numbers move during a turn instead of only at
+   the end. Everything degrades to the old inline layout when not pinned (no
+   tty, a pipe, or a terminal too short). */
+#define ST_FOOT_ROWS 3 /* the footer's own lines */
+static int g_pinned;
+
+static void footer_text(buf *b, const FooterStats *fs); /* defined below */
+
+int status_pinned(void) { return g_pinned; }
+
+/* The scroll region is rows 1..tx_bottom (the prompt lives on tx_bottom and
+   scrolls with the transcript); the footer occupies the rows below it. */
+static int st_tx_bottom(void) { return term_rows() - ST_FOOT_ROWS; }
+static int st_foot_top(void) { return st_tx_bottom() + 1; }
+
+/* Append s[0,n) to dst, stopping after width display columns. Escape
+   sequences are copied verbatim and cost no columns, so colour survives. */
+static void clip_line(buf *dst, const char *s, size_t n, int width) {
+  int state = 0, cols = 0;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (ansi_skip(&state, c)) {
+      buf_addc(dst, (char)c); /* a control byte: emit as-is, costs nothing */
+      continue;
+    }
+    /* a UTF-8 continuation byte is part of the character already counted:
+       emit it without charging a column, so a multibyte glyph is never cut
+       in half (disp_cols uses the same lead-byte rule). */
+    if ((c & 0xC0) == 0x80) {
+      buf_addc(dst, (char)c);
+      continue;
+    }
+    if (cols >= width) {
+      buf_adds(dst, "\033[0m"); /* close any colour we cut mid-way */
+      return;
+    }
+    buf_addc(dst, (char)c);
+    cols++;
+  }
+}
+
+/* Paint the footer lines at their reserved rows; the cursor is saved/restored
+   around it so a stream mid-write keeps its place. Lines are hard-clipped to
+   the width so the bar can never wrap into itself or scroll the screen. */
+static void draw_footer_bar(const FooterStats *fs) {
+  buf b = {0};
+  buf_adds(&b, "\0337");       /* DECSC */
+  buf_adds(&b, "\033[?7l");    /* autowrap off: an overlong footer line clips
+                                   at the edge instead of wrapping into the
+                                   bar (or scrolling) on a narrow terminal */
+  /* re-assert the region every draw: a resize changes term_rows() and the
+     reserved rows must follow, and a stray region reset is repaired here */
+  buf_addf(&b, "\033[1;%dr", st_tx_bottom());
+  buf_addf(&b, "\033[%d;1H", st_foot_top());
+  int width = term_width();
+  /* render the footer, then clip it line by line to the width */
+  buf ft = {0};
+  buf_adds(&ft, C_DIM);
+  footer_text(&ft, fs);
+  for (size_t i = 0, start = 0; i <= ft.n; i++) {
+    if (i < ft.n && ft.p[i] != '\n') continue;
+    clip_line(&b, ft.p + start, i - start, width);
+    if (i < ft.n) buf_adds(&b, "\033[K\r\n"); /* clear to EOL, next row */
+    start = i + 1;
+  }
+  buf_free(&ft);
+  buf_adds(&b, C_RST);
+  buf_adds(&b, "\033[J"); /* no stale tails under the bar */
+  buf_adds(&b, "\033[?7h"); /* autowrap back on for the transcript */
+  buf_adds(&b, "\0338");    /* DECRC */
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
+}
+
+void status_init(const FooterStats *fs) {
+  if (!g_ui) return;
+  if (term_rows() < ST_FOOT_ROWS + 5) return; /* too short to pin */
+  g_pinned = 1;
+  atexit(status_fini); /* a die() or a stray path must not leave the region set */
+  buf b = {0};
+  buf_addf(&b, "\033[1;%dr", st_tx_bottom()); /* scroll only the transcript */
+  buf_addf(&b, "\033[%d;1H", st_tx_bottom()); /* park on the prompt row */
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
+  draw_footer_bar(fs);
+}
+
+void status_fini(void) {
+  if (!g_pinned) return;
+  g_pinned = 0;
+  buf b = {0};
+  buf_adds(&b, "\033[r");                  /* full-screen region again */
+  buf_addf(&b, "\033[%d;1H\033[J", st_foot_top()); /* clear the reserved rows */
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
+}
+
+void status_refresh(const FooterStats *fs) {
+  if (!g_pinned) return;
+  draw_footer_bar(fs);
+}
+
 static void tok_str(buf *b, long n) {
   if (n >= 1000000) {
     double v = (double)n / 1e6;
@@ -148,6 +258,20 @@ void footer_put(const FooterStats *fs) {
    the footer exists: anything typed after that lands on the prompt line. */
 void draw_prompt(const FooterStats *fs) {
   buf b = {0};
+  if (g_pinned) {
+    /* the prompt sits on the last row of the scroll region; the footer is a
+       fixed bar below it and is refreshed separately */
+    buf_addf(&b, "\033[%d;1H", st_tx_bottom());
+    buf_adds(&b, "\r\033[K");
+    buf_adds(&b, C_USER);
+    buf_adds(&b, "> ");
+    buf_adds(&b, C_RST);
+    fflush(stdout);
+    (void)!write(1, b.p, b.n);
+    buf_free(&b);
+    draw_footer_bar(fs);
+    return;
+  }
   buf_adds(&b, "\r\033[K");   /* wipe the row the prompt goes on */
   buf_addc(&b, '\n');
   buf_adds(&b, C_DIM);
@@ -227,6 +351,13 @@ static void prompt_rewind(const char *text, int extra_rows) {
 /* After Enter: the line becomes part of the transcript, drawn by us so escape
    junk can never reach it. NULL means the line was empty: just clear. */
 void prompt_done(const char *text) {
+  if (g_pinned) {
+    /* the line (and its newline) was echoed into the scroll region already;
+       just drop the prompt colour and refresh the bar */
+    fputs(C_RST, stdout);
+    fflush(stdout);
+    return;
+  }
   prompt_rewind(text, 1);
   if (!text) return;
   buf b = {0};
@@ -242,6 +373,15 @@ void prompt_done(const char *text) {
 
 /* While editing: wipe, then redraw the footer under a fresh prompt. */
 static void prompt_redraw(const char *text, const FooterStats *fs) {
+  if (g_pinned) {
+    fputs("\r\033[K", stdout);
+    fputs(C_USER, stdout);
+    fputs("> ", stdout);
+    fputs(C_RST, stdout);
+    if (*text) (void)!write(1, text, strlen(text));
+    fflush(stdout);
+    return;
+  }
   prompt_rewind(text, 0);
   draw_prompt(fs);
   if (*text) (void)!write(1, text, strlen(text));
