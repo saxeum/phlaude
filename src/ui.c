@@ -10,6 +10,7 @@
 #include "api.h"
 #include "caps.h"
 #include "ctx.h"
+#include "git.h"
 #include "tty.h"
 #include "ui.h"
 #include "util.h"
@@ -27,10 +28,15 @@ static int g_pinned;
 static const FooterStats *g_last_fs; /* current stats, for a resize redraw */
 static int g_last_bottom = -1;       /* tx_bottom at the last layout, so a
                                         resize can clear the rows we vacated */
+static GitInfo g_git; /* cached repo state for footer line 1 */
 
 static void footer_text(buf *b, const FooterStats *fs); /* defined below */
 
 int status_pinned(void) { return g_pinned; }
+
+/* Rescan the repo for the footer. Called once per prompt (an idle boundary),
+   never mid-stream: a git fork per redraw would be far too costly. */
+void status_git_refresh(void) { git_status(&g_git); }
 
 /* The scroll region is rows 1..tx_bottom (the prompt lives on tx_bottom and
    scrolls with the transcript); the footer occupies the rows below it. */
@@ -255,8 +261,15 @@ static void ctx_bar(buf *b, long ctx) {
 }
 
 static void footer_text(buf *b, const FooterStats *fs) {
-  /* line 1: working directory */
-  cwd_str(b, (size_t)term_width() - 1);
+  /* line 1: working directory, then the repo state */
+  int width = term_width();
+  buf git = {0};
+  git_render(&git, &g_git);
+  size_t gcols = disp_cols(git.p ? git.p : "", git.n);
+  size_t room = width > 1 ? (size_t)width - 1 : 0;
+  cwd_str(b, gcols < room ? room - gcols : 0);
+  if (git.n) buf_add(b, git.p, git.n);
+  buf_free(&git);
   if (g_ui) cap_el(b);
   buf_addc(b, '\n');
 
