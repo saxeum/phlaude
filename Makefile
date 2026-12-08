@@ -3,6 +3,10 @@ CFLAGS ?= -O3 -flto -DNDEBUG
 CFLAGS += -Wall -Wextra -Wno-unused-parameter
 CPPFLAGS += $(shell pkg-config --cflags libcurl 2>/dev/null)
 LDLIBS := $(shell pkg-config --libs libcurl 2>/dev/null || echo -lcurl)
+# terminfo (ncurses' database) for terminal capabilities, not full curses:
+# chat owns the transcript, so it must not call initscr().
+TERMLIBS := $(shell pkg-config --libs ncursesw 2>/dev/null || echo -ltinfo)
+LDLIBS += $(TERMLIBS)
 
 SRC := chat.c $(wildcard src/*.c)
 OBJ := $(SRC:.c=.o)
