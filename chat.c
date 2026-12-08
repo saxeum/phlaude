@@ -11,18 +11,28 @@
  * async_after_ms (default 120s) is left running in its own process group:
  * the call returns its pid and log path.
  *
+ * ESC interrupts a turn (the stream, or the running command) and returns to
+ * the prompt. Under the prompt sits a three-line footer: cwd, session
+ * counters (tokens, cache, cost, context), and the last turn's speed.
+ *
  * build: make
  */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <langinfo.h>
+#include <locale.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -253,11 +263,63 @@ static void json_escape(buf *o, const char *s, size_t n) {
 /* ------------------------------------------------------------------ state */
 
 static int g_tty = 0; /* stderr is a terminal */
+static int g_ui = 0;  /* stdin+stdout+stderr are all terminals: draw the bar */
 #define C_DIM (g_tty ? "\033[2m" : "")
 #define C_RST (g_tty ? "\033[0m" : "")
 #define C_TOOL (g_tty ? "\033[1;36m" : "")
 #define C_ERR (g_tty ? "\033[1;31m" : "")
 #define C_USER (g_tty ? "\033[1;32m" : "")
+
+/* ---------------------------------------------------------------- terminal */
+
+static int g_cbreak;
+static struct termios g_tio;
+static volatile sig_atomic_t g_cancel;
+
+static void tty_restore(void) {
+  if (!g_cbreak) return;
+  tcsetattr(0, TCSAFLUSH, &g_tio);
+  g_cbreak = 0;
+}
+
+static void on_sigint(int sig) {
+  (void)sig;
+  g_cancel = 1;
+}
+
+/* Non-canonical, no echo: a lone ESC reaches us without a newline. */
+static void tty_cbreak(void) {
+  if (g_cbreak || !isatty(0)) return;
+  if (tcgetattr(0, &g_tio) < 0) return;
+  struct termios t = g_tio;
+  t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+  t.c_cc[VMIN] = 1;
+  t.c_cc[VTIME] = 0;
+  if (tcsetattr(0, TCSAFLUSH, &t) == 0) g_cbreak = 1;
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_sigint;
+  sigaction(SIGINT, &sa, NULL);
+}
+
+static void tty_cooked(void) {
+  tty_restore();
+  signal(SIGINT, SIG_DFL);
+}
+
+/* Consume one pending key, if any. ESC sets *esc. Returns 1 if consumed. */
+static int key_poll(int timeout_ms, int *esc) {
+  if (!isatty(0)) return 0;
+  struct pollfd p;
+  p.fd = 0;
+  p.events = POLLIN;
+  p.revents = 0;
+  if (poll(&p, 1, timeout_ms) <= 0) return 0;
+  unsigned char c;
+  if (read(0, &c, 1) != 1) return 0;
+  if (c == 27) *esc = 1;
+  return 1;
+}
 
 /* fprintf to stderr wrapped in a colour (NULL = none). */
 static void ewf(const char *color, const char *fmt, ...) {
@@ -310,7 +372,7 @@ typedef struct {
   long ptok, ctok, rtok, cached;
   int have_usage;
   int have_content, have_reasoning, need_nl;
-  double t0, t_first;
+  double t0, t_first, t_last;
   int done;
 } Stream;
 
@@ -329,6 +391,7 @@ static void stream_free(Stream *st) {
 /* ------------------------------------------------------------------- curl */
 
 static CURL *g_curl;
+static CURLM *g_multi;
 static buf g_body;
 static const char *g_quiet_reasoning;
 
@@ -348,6 +411,7 @@ static void show_reasoning(Stream *st, const char *v, size_t n) {
 static void handle_chunk(Stream *st, const char *j) {
   const char *v;
   size_t n;
+  st->t_last = now_s();
 
   if (jfield(j, "\"reasoning_content\":", &v, &n)) show_reasoning(st, v, n);
 
@@ -506,17 +570,59 @@ static int stream_request(Stream *st) {
   curl_easy_setopt(g_curl, CURLOPT_POSTFIELDSIZE, (long)g_body.n);
   curl_easy_setopt(g_curl, CURLOPT_WRITEDATA, st);
 
-  CURLcode rc = curl_easy_perform(g_curl);
-  if (st->line.n) handle_line(st); /* flush a final line sent without \n */
-  long http = 0;
-  curl_easy_getinfo(g_curl, CURLINFO_RESPONSE_CODE, &http);
-  st->done = 1;
-
-  if (rc != CURLE_OK) {
-    ewf(C_ERR, "[curl] %s\n", curl_easy_strerror(rc));
-    if (st->raw.n) fprintf(stderr, "%s\n", st->raw.p);
+  CURLMcode mc = curl_multi_add_handle(g_multi, g_curl);
+  if (mc != CURLM_OK) {
+    ewf(C_ERR, "[curl] %s\n", curl_multi_strerror(mc));
     return -1;
   }
+
+  int running = 1, cancelled = 0;
+  while (running && !cancelled) {
+    mc = curl_multi_perform(g_multi, &running);
+    if (mc != CURLM_OK) {
+      ewf(C_ERR, "[curl] %s\n", curl_multi_strerror(mc));
+      break;
+    }
+    if (!running) break;
+    if (g_cancel) {
+      cancelled = 1;
+      break;
+    }
+
+    /* wait on the transfer, and on stdin so ESC lands mid-stream */
+    struct curl_waitfd wfd;
+    memset(&wfd, 0, sizeof wfd);
+    unsigned nfd = 0;
+    if (g_cbreak) {
+      wfd.fd = 0;
+      wfd.events = CURL_WAIT_POLLIN;
+      nfd = 1;
+    }
+    int numfds = 0;
+    mc = curl_multi_poll(g_multi, &wfd, nfd, 100, &numfds);
+    if (mc != CURLM_OK) {
+      ewf(C_ERR, "[curl] %s\n", curl_multi_strerror(mc));
+      break;
+    }
+    if (g_cancel) {
+      cancelled = 1;
+      break;
+    }
+    if (nfd && (wfd.revents & CURL_WAIT_POLLIN)) {
+      int esc = 0;
+      key_poll(0, &esc);
+      if (esc) cancelled = 1;
+    }
+  }
+  curl_multi_remove_handle(g_multi, g_curl);
+  if (st->line.n) handle_line(st); /* flush a final line sent without \n */
+  st->done = 1;
+  if (cancelled) return -2;
+
+  long http = 0;
+  curl_easy_getinfo(g_curl, CURLINFO_RESPONSE_CODE, &http);
+
+  if (mc != CURLM_OK) return -1;
   if (http != 200) {
     ewf(C_ERR, "[http %ld]\n", http);
     if (st->raw.n) fprintf(stderr, "%s\n", st->raw.p);
@@ -647,11 +753,11 @@ static void drain_to(int fd, char *b, size_t bn) {
 }
 
 /* Run cmd; echo its output live, collect head/tail into out. */
-static void run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
+static int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
   int logfd = open(logpath, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
   if (logfd < 0) {
     buf_addf(out, "[chat: cannot create log %s: %s]\n", logpath, strerror(errno));
-    return;
+    return 0;
   }
   while (waitpid(-1, NULL, WNOHANG) > 0) {} /* reap earlier background jobs */
 
@@ -670,16 +776,22 @@ static void run_bash(const char *cmd, long async_ms, const char *logpath, buf *o
   close(logfd);
   if (pid < 0) {
     buf_addf(out, "[chat: fork failed: %s]\n", strerror(errno));
-    return;
+    return 0;
   }
 
   int fd = open(logpath, O_RDONLY | O_CLOEXEC);
   char b[65536];
-  int status = 0, alive = 1;
+  int status = 0, alive = 1, interrupted = 0;
   double deadline = async_ms > 0 ? t0 + (double)async_ms / 1000.0 : 0.0;
 
   for (;;) {
     drain_to(fd, b, sizeof b);
+    int esc = 0;
+    if (key_poll(0, &esc) && esc) g_cancel = 1;
+    if (g_cancel) {
+      interrupted = 1;
+      break;
+    }
     if (waitpid(pid, &status, WNOHANG) == pid) {
       drain_to(fd, b, sizeof b);
       alive = 0;
@@ -694,6 +806,30 @@ static void run_bash(const char *cmd, long async_ms, const char *logpath, buf *o
   }
 
   long ms = (long)((now_s() - t0) * 1000.0);
+  if (interrupted) {
+    kill(-pid, SIGTERM);
+    int done = 0;
+    for (int i = 0; i < 100 && !done; i++) {
+      if (waitpid(pid, &status, WNOHANG) == pid) done = 1;
+      else {
+        struct timespec ts = {0, 10 * 1000 * 1000};
+        nanosleep(&ts, NULL);
+      }
+    }
+    if (!done) {
+      kill(-pid, SIGKILL);
+      while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    }
+    buf_addf(out, "[interrupted by user after %ldms: killed process group %d]\n",
+             ms, (int)pid);
+    if (fd >= 0) log_summary(fd, logpath, out);
+    buf_addf(out, "[log: %s]\n", logpath);
+    ewf(C_ERR, "[interrupted: killed %d after %ldms]\n", (int)pid, ms);
+    if (fd >= 0) close(fd);
+    fflush(stdout);
+    fflush(stderr);
+    return 1;
+  }
   if (alive) {
     buf_addf(out, "[still running after %ldms: pid %d, log %s]\n", ms, (int)pid,
              logpath);
@@ -711,30 +847,56 @@ static void run_bash(const char *cmd, long async_ms, const char *logpath, buf *o
   if (fd >= 0) close(fd);
   fflush(stdout);
   fflush(stderr);
+  return 0;
 }
 
 /* ------------------------------------------------------------------- loop */
 
-static void print_stats(Stream *st) {
-  double dt = now_s() - st->t0;
-  double ttft = st->t_first ? st->t_first - st->t0 : 0.0;
-  if (st->need_nl) {
-    fputc('\n', stderr);
-    st->need_nl = 0;
-  }
-  ewf(C_DIM,
-      "[%.2fs | ttft %.2fs | in %ld (cached %ld) | out %ld (think %ld)]\n", dt,
-      ttft, st->ptok, st->cached, st->ctok, st->rtok);
-  if (st->finish_reason[0] && strcmp(st->finish_reason, "stop") &&
-      strcmp(st->finish_reason, "tool_calls"))
-    ewf(C_ERR, "[finish_reason %s]\n", st->finish_reason);
+typedef struct {
+  double t0, elapsed, ttft, gen; /* gen: seconds spent generating tokens */
+  long ptok, ctok, rtok, cached;
+  int reqs, calls;
+} TurnStats;
+
+/* Session counters for the footer. */
+static struct {
+  long in, out, reason, cached, ctx; /* tokens; ctx = last prompt size */
+  double cost;
+  double ttft, tok_s;
+  long turn_out;
+  int cancelled;
+} g_foot;
+
+/* deepseek-flash list price, USD per 1M tokens (api-docs.deepseek.com):
+   cache hit 0.003, cache miss 0.15, output 0.6 off-peak; peak doubles.
+   Peak = 01:00-04:00 and 06:00-10:00 UTC, Mon-Fri. */
+static int utc_peak(void) {
+  time_t t = time(NULL);
+  struct tm tm;
+  gmtime_r(&t, &tm);
+  if (tm.tm_wday == 0 || tm.tm_wday == 6) return 0;
+  return (tm.tm_hour >= 1 && tm.tm_hour < 4) || (tm.tm_hour >= 6 && tm.tm_hour < 10);
 }
 
-static void run_tool_turn(Msg *m) {
+static void foot_add_usage(Stream *st) {
+  g_foot.in += st->ptok;
+  g_foot.out += st->ctok;
+  g_foot.reason += st->rtok;
+  g_foot.cached += st->cached;
+  g_foot.ctx = st->ptok;
+  double k = utc_peak() ? 2.0 : 1.0;
+  double miss = (double)(st->ptok - st->cached);
+  g_foot.cost += k * (miss * 0.15 + (double)st->cached * 0.003 +
+                      (double)st->ctok * 0.6) / 1e6;
+}
+
+/* A live tool run returns 1 if the user pressed ESC. */
+static int run_tool_turn(Msg *m) {
   /* push_msg may realloc g_msg: take the tool list before pushing anything */
   ToolCall *tcs = m->tcs;
   int ntc = m->ntc;
   static int seq;
+  int interrupted = 0;
 
   for (int k = 0; k < ntc; k++) {
     ToolCall *t = &tcs[k];
@@ -743,7 +905,10 @@ static void run_tool_turn(Msg *m) {
 
     buf result = {0};
     BashArgs a;
-    if (!decoded.p || !parse_bash_args(decoded.p, &a)) {
+    if (interrupted || g_cancel) {
+      interrupted = 1;
+      buf_adds(&result, "[skipped: interrupted by user]\n");
+    } else if (!decoded.p || !parse_bash_args(decoded.p, &a)) {
       ewf(C_ERR, "[bash] bad arguments: %s\n", decoded.p ? decoded.p : "");
       buf_addf(&result, "[error] could not parse arguments: %s\n",
                decoded.p ? decoded.p : "");
@@ -755,7 +920,7 @@ static void run_tool_turn(Msg *m) {
       fprintf(stderr, "$ %s%s", a.command, C_RST);
       fputc('\n', stderr);
       fflush(stderr);
-      run_bash(a.command, a.async_ms, logpath, &result);
+      if (run_bash(a.command, a.async_ms, logpath, &result)) interrupted = 1;
       free(a.command);
       free(a.description);
     }
@@ -765,22 +930,55 @@ static void run_tool_turn(Msg *m) {
     tm->content = result.p ? result.p : xstrdup("(no output)\n");
     buf_free(&decoded);
   }
+  return interrupted;
 }
 
-/* Run one user turn to completion (tool loop). Returns 0 on success. */
-static int agent_turn(void) {
+/* Run one user turn to completion. 0 ok, -1 error, -2 interrupted by ESC. */
+static int agent_turn(TurnStats *ts) {
+  ts->t0 = now_s();
+
   for (int iter = 0; iter < MAX_ITER; iter++) {
     Stream st;
     memset(&st, 0, sizeof st);
     st.t0 = now_s();
 
-    if (stream_request(&st) != 0) {
+    int rc = stream_request(&st);
+    ts->reqs++;
+    foot_add_usage(&st);
+    if (st.t_first && st.t_last > st.t_first) ts->gen += st.t_last - st.t_first;
+    ts->ptok += st.ptok;
+    ts->ctok += st.ctok;
+    ts->rtok += st.rtok;
+    ts->cached += st.cached;
+    if (!ts->ttft && st.t_first) ts->ttft = st.t_first - st.t0;
+    if (st.need_nl) {
+      fputc('\n', stderr);
+      st.need_nl = 0;
+    }
+
+    if (rc == -2) {
+      /* keep what the model had said, unless a tool call was in flight */
+      if (st.ntc == 0 && st.content.n) {
+        if (st.content.p[st.content.n - 1] != '\n') buf_addc(&st.content, '\n');
+        buf_adds(&st.content, "[interrupted by user]");
+        Msg *m = push_msg("assistant");
+        m->content = st.content.p;
+        st.content = (buf){0};
+      }
+      ewf(C_ERR, "\n[esc: interrupted]\n");
       stream_free(&st);
+      ts->elapsed = now_s() - ts->t0;
+      return -2;
+    }
+    if (rc != 0) {
+      stream_free(&st);
+      ts->elapsed = now_s() - ts->t0;
       return -1;
     }
 
     Msg *m = push_msg("assistant");
-    int ntc = st.ntc;    ToolCall *tcs = NULL;
+    int ntc = st.ntc;
+    ToolCall *tcs = NULL;
     if (ntc) {
       tcs = calloc((size_t)ntc, sizeof(ToolCall));
       if (!tcs) die("out of memory");
@@ -800,7 +998,10 @@ static int agent_turn(void) {
       fflush(stdout);
     }
 
-    print_stats(&st);
+    if (st.finish_reason[0] && strcmp(st.finish_reason, "stop") &&
+        strcmp(st.finish_reason, "tool_calls"))
+      ewf(C_ERR, "[finish_reason %s]\n", st.finish_reason);
+
     buf_free(&st.line);
     buf_free(&st.raw);
     st.line = (buf){0};
@@ -812,14 +1013,182 @@ static int agent_turn(void) {
         ewf(C_ERR, "[empty response]\n");
         return -1;
       }
+      ts->elapsed = now_s() - ts->t0;
       return 0;
     }
 
-    run_tool_turn(m);
+    ts->calls += ntc;
+    int interrupted = run_tool_turn(m);
     stream_free(&st);
+    if (interrupted) {
+      ewf(C_ERR, "[esc: interrupted]\n");
+      ts->elapsed = now_s() - ts->t0;
+      return -2;
+    }
   }
   ewf(C_ERR, "[stopped: %d tool iterations]\n", MAX_ITER);
+  ts->elapsed = now_s() - ts->t0;
   return -1;
+}
+
+/* ---------------------------------------------------------------- status bar */
+
+static int utf8_locale(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char *cs = nl_langinfo(CODESET);
+    cached = cs && (!strcmp(cs, "UTF-8") || !strcasecmp(cs, "utf8"));
+  }
+  return cached;
+}
+
+/* Screen columns in s[0..n): every byte that is not a UTF-8 continuation. */
+static size_t disp_cols(const char *s, size_t n) {
+  size_t cols = 0;
+  for (size_t i = 0; i < n; i++)
+    if (((unsigned char)s[i] & 0xC0) != 0x80) cols++;
+  return cols;
+}
+
+/* Bytes of s covering at most maxcols screen columns (UTF-8 continuation
+   bytes are never counted). Returns a byte offset, not a column count. */
+static size_t take_cols(const char *s, size_t n, size_t maxcols) {
+  size_t cols = 0, i = 0;
+  while (i < n) {
+    if (((unsigned char)s[i] & 0xC0) != 0x80) {
+      if (cols == maxcols) break;
+      cols++;
+    }
+    i++;
+  }
+  return i;
+}
+
+/* ---------------------------------------------------------------- footer */
+
+static void tok_str(buf *b, long n) {
+  if (n >= 1000000) {
+    double v = (double)n / 1e6;
+    buf_addf(b, v >= 10 ? "%.0fM" : "%.1fM", v);
+  } else if (n >= 1000) {
+    double v = (double)n / 1e3;
+    buf_addf(b, v >= 10 ? "%.0fk" : "%.1fk", v);
+  } else {
+    buf_addf(b, "%ld", n);
+  }
+}
+
+static int term_width(void) {
+  int width = g_tty ? 80 : 100;
+  struct winsize ws;
+  if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40) width = (int)ws.ws_col;
+  return width;
+}
+
+/* cwd with $HOME written as ~; a long path loses its head, not its tail */
+static void cwd_str(buf *b, size_t maxcols) {
+  static char cwd[4096];
+  static int got;
+  if (!got) {
+    if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "?");
+    got = 1;
+  }
+  buf p = {0};
+  const char *home = getenv("HOME");
+  size_t hl = home ? strlen(home) : 0;
+  if (home && !strncmp(cwd, home, hl)) {
+    buf_adds(&p, "~");
+    buf_adds(&p, cwd + hl);
+  } else {
+    buf_adds(&p, cwd);
+  }
+
+  size_t cols = disp_cols(p.p, p.n);
+  if (cols > maxcols && maxcols) {
+    size_t skip = take_cols(p.p, p.n, cols - (maxcols - 1));
+    buf_adds(b, utf8_locale() ? "\xe2\x80\xa6" : "~");
+    buf_add(b, p.p + skip, p.n - skip);
+  } else {
+    buf_adds(b, p.p ? p.p : "");
+  }
+  buf_free(&p);
+}
+
+/* Clear to end of line; keeps stale text from showing through a shorter line. */
+static void eol(buf *b) {
+  if (g_ui) buf_adds(b, "\033[K");
+}
+
+static void footer_text(buf *b) {
+  /* line 1: working directory */
+  cwd_str(b, (size_t)term_width() - 1);
+  eol(b);
+  buf_addc(b, '\n');
+
+  /* line 2: tokens, cache, cost, context, mode, model, state */
+  buf_adds(b, "\xe2\x86\x91");
+  tok_str(b, g_foot.in);
+  buf_adds(b, " \xe2\x86\x93");
+  tok_str(b, g_foot.out);
+  buf_adds(b, " R");
+  tok_str(b, g_foot.cached);
+  buf_adds(b, " CH");
+  if (g_foot.in) buf_addf(b, "%.1f%%", 100.0 * (double)g_foot.cached / (double)g_foot.in);
+  else buf_adds(b, "0%");
+  if (g_foot.cost < 0.01) buf_addf(b, " $%.4f", g_foot.cost);
+  else buf_addf(b, " $%.3f", g_foot.cost);
+  buf_addf(b, " %.1f%%/1.0M", 100.0 * (double)g_foot.ctx / 1048576.0);
+  buf_adds(b, " (auto)  " MODEL " ");
+  if (g_foot.cancelled) {
+    buf_adds(b, C_ERR);
+    buf_adds(b, "\xe2\x80\xa2");
+    buf_adds(b, C_DIM);
+  } else {
+    buf_adds(b, "\xe2\x80\xa2");
+  }
+  eol(b);
+  buf_addc(b, '\n');
+
+  /* line 3: last turn's speed */
+  if (g_foot.ttft > 0) {
+    buf_addf(b, "TTFT %.2fs \xc2\xb7 %.1f tok/s", g_foot.ttft, g_foot.tok_s);
+  } else {
+    buf_adds(b, "TTFT \xe2\x80\x94 \xc2\xb7 \xe2\x80\x94 tok/s");
+  }
+  buf_addf(b, " (%ld tok)", g_foot.turn_out);
+  if (g_foot.cancelled) buf_adds(b, " \xc2\xb7 cancelled");
+  eol(b);
+}
+
+/* Footer as three plain lines, for one-shot use and piped stdin. */
+static void footer_put(void) {
+  buf b = {0};
+  buf_adds(&b, C_DIM);
+  footer_text(&b);
+  buf_adds(&b, C_RST);
+  buf_addc(&b, '\n');
+  fwrite(b.p, 1, b.n, stderr);
+  fflush(stderr);
+  buf_free(&b);
+}
+
+/* Prompt on the current row with the three footer lines under it, each
+   written front to back in a single write() so the prompt appears only once
+   the footer exists: anything typed after that lands on the prompt line. */
+static void draw_prompt(void) {
+  buf b = {0};
+  buf_adds(&b, "\r\033[K");   /* wipe the row the prompt goes on */
+  buf_addc(&b, '\n');
+  buf_adds(&b, C_DIM);
+  footer_text(&b);
+  buf_adds(&b, C_RST);
+  buf_adds(&b, "\r\033[3A");  /* three lines up: the prompt row */
+  buf_adds(&b, C_USER);
+  buf_adds(&b, "> ");
+  buf_adds(&b, C_RST);
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
 }
 
 /* -------------------------------------------------------------- bootstrap */
@@ -857,6 +1226,8 @@ static char *env_file_get(const char *path, const char *name) {
 static void setup_curl(const char *base, const char *key) {
   g_curl = curl_easy_init();
   if (!g_curl) die("curl_easy_init failed");
+  g_multi = curl_multi_init();
+  if (!g_multi) die("curl_multi_init failed");
 
   static char auth[512];
   snprintf(auth, sizeof auth, "Authorization: Bearer %s", key);
@@ -882,7 +1253,10 @@ static void setup_curl(const char *base, const char *key) {
 
 int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
+  setlocale(LC_CTYPE, "");
   g_tty = isatty(2);
+  g_ui = isatty(0) && isatty(1) && isatty(2);
+  atexit(tty_restore);
 
   int quiet = 0, one_shot = 0;
   buf prompt = {0};
@@ -935,25 +1309,52 @@ int main(int argc, char **argv) {
   free(cwd);
 
   int rc = 0;
+  TurnStats ts;
+  memset(&ts, 0, sizeof ts);
+
   if (one_shot) {
     ewf(C_DIM, "[%s via %s | tool: bash]\n", MODEL, base);
     Msg *m = push_msg("user");
     m->content = prompt.p;
     prompt = (buf){0};
-    rc = agent_turn();
+    g_cancel = 0;
+    tty_cbreak();
+    rc = agent_turn(&ts);
+    tty_cooked();
+    g_foot.ttft = ts.ttft;
+    g_foot.turn_out = ts.ctok;
+    g_foot.tok_s = ts.gen > 0 ? (double)ts.ctok / ts.gen : 0.0;
+    g_foot.cancelled = rc == -2;
+    footer_put();
+    rc = rc ? 1 : 0;
   } else {
     char *line = NULL;
     size_t cap = 0;
     for (;;) {
-      if (isatty(0)) {
-        fprintf(stdout, "%s\n> %s", C_USER, C_RST);
+      if (g_ui) draw_prompt();
+      else if (isatty(0)) {
+        fprintf(stdout, "%s> %s", C_USER, C_RST);
         fflush(stdout);
       }
+
       ssize_t r = getline(&line, &cap, stdin);
+      if (g_ui) { /* the cursor dropped onto the footer: erase it all */
+        fputs("\r\033[J", stdout);
+        fflush(stdout);
+      }
       if (r <= 0) break;
       while (r && (line[r - 1] == '\n' || line[r - 1] == '\r')) line[--r] = 0;
+      /* an ESC pressed while idle lands in the input buffer: drop it */
+      {
+        size_t w = 0;
+        for (size_t i = 0; i < (size_t)r; i++)
+          if (line[i] != '\x1b') line[w++] = line[i];
+        line[w] = 0;
+        r = (ssize_t)w;
+      }
       if (!r) continue;
-      if (!strcmp(line, "/exit") || !strcmp(line, "/quit") || !strcmp(line, "exit")) break;
+      if (!strcmp(line, "/exit") || !strcmp(line, "/quit") || !strcmp(line, "exit"))
+        break;
       if (!strcmp(line, "/reset")) {
         for (int i = 1; i < g_nmsg; i++) {
           free(g_msg[i].role);
@@ -970,14 +1371,24 @@ int main(int argc, char **argv) {
           }
         }
         g_nmsg = 1;
+        memset(&ts, 0, sizeof ts);
+        memset(&g_foot, 0, sizeof g_foot);
         ewf(C_DIM, "[history cleared]\n");
         continue;
       }
-      if (isatty(0))
-        ewf(C_DIM, "[%s via %s | tool: bash]\n", MODEL, base);
+
       Msg *m = push_msg("user");
       m->content = xstrdup(line);
-      if (agent_turn() != 0) rc = 1;
+      memset(&ts, 0, sizeof ts);
+      g_cancel = 0;
+      tty_cbreak();
+      int tres = agent_turn(&ts);
+      tty_cooked();
+      g_foot.ttft = ts.ttft;
+      g_foot.turn_out = ts.ctok;
+      g_foot.tok_s = ts.gen > 0 ? (double)ts.ctok / ts.gen : 0.0;
+      g_foot.cancelled = tres == -2;
+      if (!g_ui) footer_put();
     }
     free(line);
   }
