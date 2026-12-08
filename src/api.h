@@ -23,7 +23,7 @@
 
    Override with $CHAT_PROVIDERS (comma-separated) to pick providers closer
    to you or cheaper ones; empty means OpenRouter's default auto-routing. */
-#define DEFAULT_PROVIDERS "DeepInfra,Fireworks,Together,DeepSeek"
+#define DEFAULT_PROVIDERS "Together,BaseTen,CoreWeave,DeepInfra"
 
 typedef struct {
   char *id;
