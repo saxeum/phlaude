@@ -1,0 +1,145 @@
+/* tty.c -- styling, width, column arithmetic, raw mode, the keyboard. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <langinfo.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "tty.h"
+
+static int g_cbreak;
+static struct termios g_tio;
+
+int g_tty = 0; /* stderr is a terminal */
+int g_ui = 0;  /* stdin+stdout+stderr are all terminals: draw the bar */
+/* Thinking gets a register nothing else uses: grey italic, indented. Dim on
+   its own would collide with the harness's own meta lines (footer, timings). */
+
+/* Terminal width in columns; the footer and the thinking block both wrap
+   against it. 80/100 are only fallbacks for a pipe. */
+int term_width(void) {
+  int width = g_tty ? 80 : 100;
+  struct winsize ws;
+  if (ioctl(2, TIOCGWINSZ, &ws) == 0 && ws.ws_col >= 40) width = (int)ws.ws_col;
+  return width;
+}
+
+int utf8_locale(void) {
+  static int cached = -1;
+  if (cached < 0) {
+    const char *cs = nl_langinfo(CODESET);
+    cached = cs && (!strcmp(cs, "UTF-8") || !strcasecmp(cs, "utf8"));
+  }
+  return cached;
+}
+
+/* Screen columns in s[0..n): every byte that is not a UTF-8 continuation. */
+size_t disp_cols(const char *s, size_t n) {
+  size_t cols = 0;
+  for (size_t i = 0; i < n; i++)
+    if (((unsigned char)s[i] & 0xC0) != 0x80) cols++;
+  return cols;
+}
+
+/* Bytes of s covering at most maxcols screen columns (UTF-8 continuation
+   bytes are never counted). Returns a byte offset, not a column count. */
+size_t take_cols(const char *s, size_t n, size_t maxcols) {
+  size_t cols = 0, i = 0;
+  while (i < n) {
+    if (((unsigned char)s[i] & 0xC0) != 0x80) {
+      if (cols == maxcols) break;
+      cols++;
+    }
+    i++;
+  }
+  return i;
+}
+
+static int g_cbreak;
+static struct termios g_tio;
+volatile sig_atomic_t g_cancel;
+
+void tty_restore(void) {
+  if (!g_cbreak) return;
+  tcsetattr(0, TCSAFLUSH, &g_tio);
+  g_cbreak = 0;
+}
+
+static void on_sigint(int sig) {
+  (void)sig;
+  g_cancel = 1;
+}
+
+/* Non-canonical, no echo: a lone ESC reaches us without a newline. The
+   SIGINT handler goes in either way, so ^C stops the turn instead of the
+   process when stdin is a pipe. */
+void tty_cbreak(void) {
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = on_sigint;
+  sigaction(SIGINT, &sa, NULL);
+
+  if (g_cbreak || !isatty(0)) return;
+  if (tcgetattr(0, &g_tio) < 0) return;
+  struct termios t = g_tio;
+  t.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+  t.c_cc[VMIN] = 1;
+  t.c_cc[VTIME] = 0;
+  if (tcsetattr(0, TCSAFLUSH, &t) == 0) g_cbreak = 1;
+}
+
+int tty_raw(void) { return g_cbreak; }
+
+void tty_cooked(void) {
+  tty_restore();
+  signal(SIGINT, SIG_DFL);
+}
+
+/* Consume one pending key, if any. ESC sets *esc. Returns 1 if consumed.
+   During a turn the keyboard is a single control: typeahead is discarded, so
+   a stray key cannot leak into the next prompt. */
+int key_poll(int timeout_ms, int *esc) {
+  if (!isatty(0)) return 0;
+  struct pollfd p;
+  p.fd = 0;
+  p.events = POLLIN;
+  p.revents = 0;
+  if (poll(&p, 1, timeout_ms) <= 0) return 0;
+  unsigned char c;
+  if (read(0, &c, 1) != 1) return 0;
+  if (c == 27) *esc = 1;
+  return 1;
+}
+
+/* fprintf to stderr wrapped in a colour (NULL = none). */
+void ewf(const char *color, const char *fmt, ...) {
+  if (color) fputs(color, stderr);
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(stderr, fmt, ap);
+  va_end(ap);
+  if (color) fputs(C_RST, stderr);
+}
+
+/* One machine for the escape sequences a careless or hostile program can emit:
+   ESC [ ... final byte, and ESC ] ... BEL (OSC, which can retitle the terminal
+   or write the clipboard). Both the live output filter and the prompt
+   sanitiser want the same rules, so both drive this. */
+int ansi_skip(int *state, unsigned char c) {
+  switch (*state) {
+    case 1: *state = (c == '[') ? 2 : (c == ']') ? 3 : 0; return 1;
+    case 2: if (c >= '@' && c <= '~') *state = 0; return 1;
+    case 3: *state = (c == 0x07) ? 0 : (c == 0x1b) ? 4 : 3; return 1;
+    case 4: *state = (c == '\\') ? 0 : 3; return 1;
+    default: break;
+  }
+  if (c == 0x1b) { *state = 1; return 1; }
+  return 0;
+}

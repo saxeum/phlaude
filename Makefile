@@ -1,23 +1,40 @@
 CC ?= cc
 CFLAGS ?= -O3 -flto -DNDEBUG
-CFLAGS += -Wall -Wextra -Wno-unused-parameter -MMD -MP
-LDLIBS := $(shell pkg-config --libs libcurl 2>/dev/null || echo -lcurl)
+CFLAGS += -Wall -Wextra -Wno-unused-parameter
 CPPFLAGS += $(shell pkg-config --cflags libcurl 2>/dev/null)
+LDLIBS := $(shell pkg-config --libs libcurl 2>/dev/null || echo -lcurl)
 
-chat: chat.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ chat.c $(LDLIBS)
+SRC := chat.c $(wildcard src/*.c)
+OBJ := $(SRC:.c=.o)
+DEPS := -MMD -MP
 
-# -march=native: faster, but the binary only runs on this CPU family
-native: chat.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) -march=native -o chat chat.c $(LDLIBS)
+# Incremental: one object per module, so an edit rebuilds only its own file.
+chat: $(OBJ)
+	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-debug: chat.c
-	$(CC) $(CPPFLAGS) -g -O1 -fsanitize=address,undefined \
-	  -Wall -Wextra -Wno-unused-parameter -o chat-debug chat.c $(LDLIBS)
+%.o: %.c
+	$(CC) $(CFLAGS) $(DEPS) $(CPPFLAGS) -c -o $@ $<
+
+# One-shot builds for the two variants where per-object caching does not matter.
+# -march=native: faster, but the binary only runs on this CPU family.
+native: $(SRC)
+	$(CC) $(CFLAGS) -march=native $(CPPFLAGS) -o chat $(SRC) $(LDLIBS)
+
+debug: $(SRC)
+	$(CC) -g -O1 -fsanitize=address,undefined -Wall -Wextra \
+	  -Wno-unused-parameter $(CPPFLAGS) -o chat-debug $(SRC) $(LDLIBS)
+
+test: tests/test.c $(filter-out chat.o,$(OBJ))
+	$(CC) -O1 -g -w $(CPPFLAGS) -o tests/test tests/test.c \
+	  $(filter-out chat.o,$(OBJ)) $(LDLIBS)
+	./tests/test
+
+e2e: chat
+	python3 tests/e2e.py
 
 clean:
-	rm -f chat chat-debug *.d
+	rm -f chat chat-debug tests/test *.o src/*.o *.d src/*.d tests/*.d
 
--include *.d
+-include $(OBJ:.o=.d)
 
-.PHONY: native debug clean
+.PHONY: native debug test e2e clean

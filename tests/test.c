@@ -1,0 +1,255 @@
+/* test.c -- unit tests for the parts that do not need a terminal, a socket or
+   a fork. `make test` builds and runs this.
+ *
+ * What is covered: the growable string, dotenv lookup, the JSON reader and
+ * writer, the column arithmetic the footer and the thinking block wrap on, the
+ * shared escape-sequence machine, the bash tool's argument parser and its
+ * log head/tail summary, and the tool schema the request advertises.
+ */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../src/api.h"
+#include "../src/bash.h"
+#include "../src/json.h"
+#include "../src/tty.h"
+#include "../src/util.h"
+
+static int fails;
+
+#define CHECK(cond)                                                     \
+  do {                                                                  \
+    if (!(cond)) {                                                      \
+      fprintf(stderr, "FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);   \
+      fails++;                                                          \
+    }                                                                   \
+  } while (0)
+
+#define CHECK_STR(got, want)                                            \
+  do {                                                                  \
+    const char *g_ = (got), *w_ = (want);                               \
+    if (!g_ || strcmp(g_, w_)) {                                        \
+      fprintf(stderr, "FAIL %s:%d  got \"%s\", want \"%s\"\n",          \
+              __FILE__, __LINE__, g_ ? g_ : "(null)", w_);              \
+      fails++;                                                          \
+    }                                                                   \
+  } while (0)
+
+static void test_buf(void) {
+  buf b = {0};
+  buf_adds(&b, "hello");
+  buf_addc(&b, ' ');
+  buf_addf(&b, "%s %d", "world", 42);
+  CHECK_STR(b.p, "hello world 42");
+
+  /* buf_addf must not silently truncate: this used to stop at 512 bytes */
+  buf big = {0};
+  for (int i = 0; i < 200; i++) buf_addf(&big, "%d,", i % 10);
+  CHECK(big.n == 400);
+  CHECK(strstr(big.p, "9,0,1,2,") != NULL);
+
+  buf_free(&b); /* buf_copy appends; that is checked below */
+  buf_free(&big);
+
+  buf x = {0}, y = {0};
+  buf_adds(&y, "abc");
+  buf_copy(&x, &y);
+  CHECK_STR(x.p, "abc");
+  buf_free(&x);
+  buf_free(&y);
+}
+
+static void test_env_file(void) {
+  const char *path = "/tmp/chat-test.env";
+  FILE *f = fopen(path, "w");
+  fprintf(f, "# comment\nA=1\nexport B=\"two words\"\nC='quoted'\nD=\nE=edge  \n");
+  fclose(f);
+  char *v;
+  v = env_file_get(path, "A");
+  CHECK_STR(v, "1");
+  free(v);
+  v = env_file_get(path, "B");
+  CHECK_STR(v, "two words");
+  free(v);
+  v = env_file_get(path, "C");
+  CHECK_STR(v, "quoted");
+  free(v);
+  v = env_file_get(path, "E");
+  CHECK_STR(v, "edge");
+  free(v);
+  CHECK(env_file_get(path, "MISSING") == NULL);
+  remove(path);
+}
+
+static void test_json_read(void) {
+  const char *v;
+  size_t n;
+
+  /* a tool-call delta, the shape the SSE parser feeds on */
+  const char *j = "{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\","
+                  "\"function\":{\"name\":\"bash\","
+                  "\"arguments\":\"{\\\"command\\\": \\\"ls -la\\\"}\"}}]}";
+  CHECK(jfield(j, "\"id\":", &v, &n) != NULL);
+  CHECK(n == 1 && v[0] == 'a');
+
+  const char *seg = jfield(j, "\"arguments\":", &v, &n);
+  CHECK(seg != NULL);
+  buf args = {0};
+  jdec(&args, v, n);
+  CHECK_STR(args.p, "{\"command\": \"ls -la\"}");
+  CHECK(jfield(args.p, "\"command\":", &v, &n) != NULL);
+  buf_free(&args);
+
+  CHECK(jnum(j, "\"index\":", -1) == 0);
+  CHECK(jnum(j, "\"missing\":", 7) == 7);
+  CHECK(jdbl("{\"cost\":0.0001234}", "\"cost\":", 0) > 0.00012);
+  CHECK(jfield("{\"content\":null}", "\"content\":", &v, &n) == NULL);
+  CHECK(jkey("{\"usage\": {\"a\":1}}", "\"usage\":") != NULL);
+
+  /* decoding: escapes, \u, and a surrogate pair (emoji) */
+  buf d = {0};
+  const char *esc = "a\\nb\\u00e9\\ud83d\\ude00\\\"\\\\";
+  jdec(&d, esc, strlen(esc));
+  CHECK_STR(d.p, "a\nb\xc3\xa9\xf0\x9f\x98\x80\"\\");
+  buf_free(&d);
+}
+
+static void test_json_write(void) {
+  buf b = {0};
+  json_escape(&b, "a\"b\\c\nd\te", 9);
+  CHECK_STR(b.p, "a\\\"b\\\\c\\nd\\te");
+  buf_free(&b);
+}
+
+static void test_columns(void) {
+  CHECK(disp_cols("\xc2\xb7", 2) == 1);          /* U+00B7: 2 bytes, 1 column */
+  CHECK(take_cols("ab\xc2\xb7" "cd", 7, 3) == 4);
+  CHECK(disp_cols("abc", 3) == 3);
+  CHECK(take_cols("abc", 3, 99) == 3);
+}
+
+static void test_ansi(void) {
+  int st = 0;
+  const char *s = "\033]0;title\007ok\033[31mred\033[0m";
+  buf out = {0};
+  for (size_t i = 0; s[i]; i++)
+    if (!ansi_skip(&st, (unsigned char)s[i])) buf_addc(&out, s[i]);
+  CHECK_STR(out.p, "okred");
+  buf_free(&out);
+}
+
+static void test_bash_args(void) {
+  BashArgs a;
+  CHECK(parse_bash_args("{\"command\":\"echo hi\",\"description\":\"d\"}", &a));
+  CHECK_STR(a.command, "echo hi");
+  CHECK_STR(a.description, "d");
+  CHECK(a.async_ms == 120000);
+  bash_args_free(&a);
+
+  CHECK(parse_bash_args("{\"command\":\"x\",\"async_after_ms\":500}", &a));
+  CHECK(a.async_ms == 500);
+  bash_args_free(&a);
+
+  /* no command: refuse rather than run an empty line */
+  CHECK(!parse_bash_args("{\"description\":\"no command\"}", &a));
+}
+
+static void test_log_summary(void) {
+  const char *path = "/tmp/chat-test.log";
+  FILE *f = fopen(path, "w");
+  for (int i = 1; i <= 2000; i++) fprintf(f, "line %d\n", i);
+  fclose(f);
+
+  int fd = open(path, O_RDONLY);
+  buf out = {0};
+  long lines = log_summary(fd, path, &out, 2000);
+  close(fd);
+  CHECK(lines == 2000);
+  CHECK(strstr(out.p, "line 1\n") != NULL);
+  CHECK(strstr(out.p, "line 400\n") != NULL);
+  CHECK(strstr(out.p, "line 401\n") == NULL); /* head stops at 400 */
+  CHECK(strstr(out.p, "1200 lines omitted") != NULL);
+  CHECK(strstr(out.p, "line 2000\n") != NULL);
+  CHECK(strstr(out.p, "line 1600\n") == NULL); /* tail starts at 1601 */
+  CHECK(strstr(out.p, "line 1602\n") != NULL);
+  buf_free(&out);
+
+  /* short enough to be returned whole */
+  f = fopen(path, "w");
+  fprintf(f, "a\nb\nc\n");
+  fclose(f);
+  fd = open(path, O_RDONLY);
+  buf small = {0};
+  CHECK(log_summary(fd, path, &small, 3) == 3);
+  CHECK_STR(small.p, "a\nb\nc\n");
+  buf_free(&small);
+  close(fd);
+
+  /* a last line without a newline still counts */
+  f = fopen(path, "w");
+  fprintf(f, "x\ny\nz");
+  fclose(f);
+  fd = open(path, O_RDONLY);
+  buf part = {0};
+  CHECK(log_summary(fd, path, &part, 2) == 3);
+  CHECK_STR(part.p, "x\ny\nz\n");
+  buf_free(&part);
+  close(fd);
+  remove(path);
+}
+
+static void test_cap_result(void) {
+  buf b = {0};
+  buf_adds(&b, "start");
+  for (size_t i = 0; i < 100 * 1024; i++) buf_addc(&b, 'x');
+  buf_adds(&b, "end");
+  cap_result(&b);
+  CHECK(b.n < 70 * 1024);
+  CHECK(strncmp(b.p, "start", 5) == 0);
+  CHECK(strstr(b.p, "omitted from this result") != NULL);
+  buf_free(&b);
+}
+
+static void test_tool_schema(void) {
+  CHECK(strstr(bash_tool_desc(), "log") != NULL);
+  buf p = {0};
+  bash_tool_params(&p);
+  CHECK(p.p && p.p[0] == '{');
+  CHECK(strstr(p.p, "\"command\"") != NULL);
+  CHECK(strstr(p.p, "\"description\"") != NULL);
+  CHECK(strstr(p.p, "\"async_after_ms\"") != NULL);
+  CHECK(strstr(p.p, "\"required\":[\"command\",\"description\"]") != NULL);
+  /* braces balance: a schema that does not is a silent 400 */
+  int depth = 0;
+  for (const char *s = p.p; *s; s++) {
+    if (*s == '{') depth++;
+    else if (*s == '}') depth--;
+    CHECK(depth >= 0);
+  }
+  CHECK(depth == 0);
+  buf_free(&p);
+}
+
+int main(void) {
+  test_buf();
+  test_env_file();
+  test_json_read();
+  test_json_write();
+  test_columns();
+  test_ansi();
+  test_bash_args();
+  test_log_summary();
+  test_cap_result();
+  test_tool_schema();
+
+  if (fails) {
+    printf("%d check(s) failed\n", fails);
+    return 1;
+  }
+  printf("all checks passed\n");
+  return 0;
+}

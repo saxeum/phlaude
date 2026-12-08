@@ -1,3 +1,10 @@
+> **Status (done, differently).** Implemented as six modules plus `chat.c`:
+> `src/{util,json,tty,ui,api,bash}`. Not the 24-file layout below — the
+> per-module externs it proposes buy nothing at this size (LTO re-optimises
+> everything at link, so a module edit saves ~0.2s, not a rebuild), and its
+> test seams are met by `tests/test.c` + `tests/e2e.py` instead. Kept for the
+> dependency analysis, which is what made the split safe.
+
 # Splitting `chat.c` into modules
 
 `chat.c` is one 1901-line translation unit. It already has eleven banner

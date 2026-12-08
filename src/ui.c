@@ -1,0 +1,310 @@
+/* ui.c -- the footer, the prompt, the query history, the line editor. */
+#define _GNU_SOURCE
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "api.h"
+#include "tty.h"
+#include "ui.h"
+#include "util.h"
+
+static void tok_str(buf *b, long n) {
+  if (n >= 1000000) {
+    double v = (double)n / 1e6;
+    buf_addf(b, v >= 10 ? "%.0fM" : "%.1fM", v);
+  } else if (n >= 1000) {
+    double v = (double)n / 1e3;
+    buf_addf(b, v >= 10 ? "%.0fk" : "%.1fk", v);
+  } else {
+    buf_addf(b, "%ld", n);
+  }
+}
+
+/* cwd with $HOME written as ~; a long path loses its head, not its tail */
+static void cwd_str(buf *b, size_t maxcols) {
+  static char cwd[4096];
+  static int got;
+  if (!got) {
+    if (!getcwd(cwd, sizeof cwd)) snprintf(cwd, sizeof cwd, "?");
+    got = 1;
+  }
+  buf p = {0};
+  const char *home = getenv("HOME");
+  size_t hl = home ? strlen(home) : 0;
+  if (home && !strncmp(cwd, home, hl)) {
+    buf_adds(&p, "~");
+    buf_adds(&p, cwd + hl);
+  } else {
+    buf_adds(&p, cwd);
+  }
+
+  size_t cols = disp_cols(p.p, p.n);
+  if (cols > maxcols && maxcols) {
+    size_t skip = take_cols(p.p, p.n, cols - (maxcols - 1));
+    buf_adds(b, utf8_locale() ? "\xe2\x80\xa6" : "~");
+    buf_add(b, p.p + skip, p.n - skip);
+  } else {
+    buf_adds(b, p.p ? p.p : "");
+  }
+  buf_free(&p);
+}
+
+static void footer_text(buf *b, const FooterStats *fs) {
+  /* line 1: working directory */
+  cwd_str(b, (size_t)term_width() - 1);
+  if (g_ui) buf_adds(b, "\033[K");
+  buf_addc(b, '\n');
+
+  /* line 2: tokens, cache, cost, context, mode, model, state */
+  buf_adds(b, "\xe2\x86\x91");
+  tok_str(b, fs->in);
+  buf_adds(b, " \xe2\x86\x93");
+  tok_str(b, fs->out);
+  buf_adds(b, " R");
+  tok_str(b, fs->cached);
+  buf_adds(b, " CH");
+  if (fs->in) buf_addf(b, "%.1f%%", 100.0 * (double)fs->cached / (double)fs->in);
+  else buf_adds(b, "0%");
+  if (fs->cost < 0.01) buf_addf(b, " $%.4f", fs->cost);
+  else buf_addf(b, " $%.3f", fs->cost);
+  buf_addf(b, " %.1f%%/1.0M", 100.0 * (double)fs->ctx / 1048576.0);
+  buf_adds(b, " (auto)  " MODEL_NAME " ");
+  if (fs->cancelled) {
+    buf_adds(b, C_ERR);
+    buf_adds(b, "\xe2\x80\xa2");
+    buf_adds(b, C_DIM);
+  } else {
+    buf_adds(b, "\xe2\x80\xa2");
+  }
+  if (g_ui) buf_adds(b, "\033[K");
+  buf_addc(b, '\n');
+
+  /* line 3: last turn's speed */
+  if (fs->ttft > 0) buf_addf(b, "TTFT %.2fs", fs->ttft);
+  else buf_adds(b, "TTFT \xe2\x80\x94");
+  buf_adds(b, " \xc2\xb7 ");
+  if (fs->tok_s > 0) buf_addf(b, "%.1f tok/s", fs->tok_s);
+  else buf_adds(b, "\xe2\x80\x94 tok/s");
+  buf_addf(b, " (%ld tok)", fs->turn_out);
+  if (fs->cancelled) buf_adds(b, " \xc2\xb7 cancelled");
+  if (g_ui) buf_adds(b, "\033[K");
+}
+
+/* Footer as three plain lines, for one-shot use and piped stdin. */
+void footer_put(const FooterStats *fs) {
+  buf b = {0};
+  buf_adds(&b, C_DIM);
+  footer_text(&b, fs);
+  buf_adds(&b, C_RST);
+  buf_addc(&b, '\n');
+  fwrite(b.p, 1, b.n, stderr);
+  fflush(stderr);
+  buf_free(&b);
+}
+
+/* Prompt on the current row with the three footer lines under it, each
+   written front to back in a single write() so the prompt appears only once
+   the footer exists: anything typed after that lands on the prompt line. */
+void draw_prompt(const FooterStats *fs) {
+  buf b = {0};
+  buf_adds(&b, "\r\033[K");   /* wipe the row the prompt goes on */
+  buf_addc(&b, '\n');
+  buf_adds(&b, C_DIM);
+  footer_text(&b, fs);
+  buf_adds(&b, C_RST);
+  buf_adds(&b, "\r\033[3A");  /* three lines up: the prompt row */
+  buf_adds(&b, C_USER);
+  buf_adds(&b, "> ");
+  buf_adds(&b, C_RST);
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
+}
+
+/* ---------------------------------------------------------------- history */
+
+/* Earlier queries, newest last. In memory for the session only. */
+static char **g_hist;
+static int g_nhist, g_cap_hist;
+
+void hist_push(const char *s) {
+  if (!s || !*s) return;
+  if (g_nhist && !strcmp(g_hist[g_nhist - 1], s)) return; /* no repeats */
+  if (g_nhist == g_cap_hist) {
+    g_cap_hist = g_cap_hist ? g_cap_hist * 2 : 32;
+    g_hist = realloc(g_hist, (size_t)g_cap_hist * sizeof *g_hist);
+    if (!g_hist) die("out of memory");
+  }
+  g_hist[g_nhist++] = xstrdup(s);
+}
+
+void hist_free(void) {
+  for (int i = 0; i < g_nhist; i++) free(g_hist[i]);
+  free(g_hist);
+  g_hist = NULL;
+  g_nhist = g_cap_hist = 0;
+}
+
+/* Drop the last character (all its UTF-8 bytes) from b. */
+static void drop_last_char(buf *b) {
+  if (!b->n) return;
+  size_t n = b->n - 1;
+  while (n > 0 && ((unsigned char)b->p[n] & 0xC0) == 0x80) n--;
+  b->n = n;
+  if (b->p) b->p[n] = 0;
+}
+
+/* Drop escape sequences and control bytes from a line of input: an arrow key
+   echoed by the terminal must never become part of a user message. */
+void sanitize_line(char *s) {
+  int state = 0;
+  size_t w = 0;
+  for (size_t i = 0; s[i]; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (ansi_skip(&state, c)) continue;
+    if (c == '\t' || c >= 0x20) s[w++] = (char)c;
+  }
+  s[w] = 0;
+}
+
+/* Wipe the prompt row and everything under it (the footer). extra_rows is how
+   far below the prompt the cursor already is: 1 after the tty echoed Enter,
+   0 while editing. */
+static void prompt_rewind(const char *text, int extra_rows) {
+  int width = term_width();
+  size_t cols = 2 + (text ? disp_cols(text, strlen(text)) : 0);
+  int rows = width > 0 ? (int)(cols / (size_t)width) : 0;
+  buf b = {0};
+  buf_addc(&b, '\r');
+  buf_addf(&b, "\033[%dA", rows + extra_rows);
+  buf_adds(&b, "\033[J");
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
+}
+
+/* After Enter: the line becomes part of the transcript, drawn by us so escape
+   junk can never reach it. NULL means the line was empty: just clear. */
+void prompt_done(const char *text) {
+  prompt_rewind(text, 1);
+  if (!text) return;
+  buf b = {0};
+  buf_adds(&b, C_USER);
+  buf_adds(&b, "> ");
+  buf_adds(&b, C_RST);
+  buf_adds(&b, text);
+  buf_addc(&b, '\n');
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
+}
+
+/* While editing: wipe, then redraw the footer under a fresh prompt. */
+static void prompt_redraw(const char *text, const FooterStats *fs) {
+  prompt_rewind(text, 0);
+  draw_prompt(fs);
+  if (*text) (void)!write(1, text, strlen(text));
+}
+
+/* Read one line on a terminal: type, backspace, ^U, ^D, and Up/Down to walk
+   the queries already sent. Nothing is left for the tty to echo, which is
+   also why arrow keys can no longer inject junk into a message. */
+ptrdiff_t read_line_ui(char **out, size_t *cap, const FooterStats *fs) {
+  buf b = {0};
+  buf draft = {0}; /* what was being typed before the first Up */
+  int hist = -1;   /* -1: the line being typed; else an index into g_hist */
+
+  tty_cbreak();
+  for (;;) {
+    unsigned char c;
+    if (read(0, &c, 1) != 1) {
+      tty_cooked();
+      buf_free(&b);
+      buf_free(&draft);
+      return -1;
+    }
+
+    if (c == '\n' || c == '\r') {
+      fputc('\n', stdout); /* prompt_done() expects the echoed newline */
+      fflush(stdout);
+      break;
+    }
+    if (c == 0x04) { /* ^D */
+      if (!b.n) {
+        tty_cooked();
+        buf_free(&b);
+        buf_free(&draft);
+        return -1;
+      }
+      continue;
+    }
+    if (c == 0x7f || c == 0x08) {
+      if (b.n) {
+        drop_last_char(&b);
+        fputs("\b \b", stdout);
+        fflush(stdout);
+      }
+      continue;
+    }
+    if (c == 0x15) { /* ^U */
+      b.n = 0;
+      prompt_redraw("", fs);
+      continue;
+    }
+    if (c == 0x1b) { /* ESC, and the CSI sequences that begin with it */
+      unsigned char s[2] = {0, 0};
+      int got = 0;
+      struct pollfd p = {0, POLLIN, 0};
+      while (got < 2 && poll(&p, 1, 40) > 0 && read(0, &s[got], 1) == 1) got++;
+
+      if (got == 2 && s[0] == '[' && (s[1] == 'A' || s[1] == 'B')) {
+        int want_up = s[1] == 'A';
+        if (want_up) {
+          if (!g_nhist) continue;
+          if (hist < 0) { /* keep the half-typed line for when we come back */
+            buf_free(&draft);
+            draft = (buf){0};
+            buf_add(&draft, b.p ? b.p : "", b.n);
+            hist = g_nhist - 1;
+          } else if (hist > 0) {
+            hist--;
+          }
+        } else {
+          if (hist < 0) continue;
+          hist++;
+          if (hist >= g_nhist) hist = -1;
+        }
+        buf_free(&b);
+        b = (buf){0};
+        if (hist < 0) buf_copy(&b, &draft);
+        else buf_adds(&b, g_hist[hist]);
+        prompt_redraw(b.p ? b.p : "", fs);
+      } else if (got == 0) { /* a lone ESC clears the line */
+        b.n = 0;
+        prompt_redraw("", fs);
+      }
+      continue;
+    }
+    if (c >= 0x20) { /* printable: keep and echo */
+      buf_addc(&b, (char)c);
+      fputc((char)c, stdout);
+      fflush(stdout);
+    }
+  }
+
+  tty_cooked();
+  buf_free(&draft);
+  if (*cap < b.n + 1) {
+    free(*out);
+    *out = malloc(b.n + 1);
+    if (!*out) die("out of memory");
+    *cap = b.n + 1;
+  }
+  memcpy(*out, b.p ? b.p : "", b.n + 1);
+  ptrdiff_t len = (ptrdiff_t)b.n;
+  buf_free(&b);
+  return len;
+}

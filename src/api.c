@@ -1,0 +1,406 @@
+/* api.c -- the conversation's wire types and the OpenRouter chat stream. */
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <curl/curl.h>
+
+#include "api.h"
+#include "bash.h"
+#include "json.h"
+#include "tty.h"
+
+static CURL *g_curl;
+static CURLM *g_multi;
+static buf g_body;
+static int g_quiet;
+
+/* Thinking is displayed at a two-column hanging indent, wrapped to the
+   terminal ourselves: the terminal's own wrap would put continuation lines
+   back at column 0 and the block would lose its edge. */
+static void think_indent(Stream *st) {
+  if (!st->tindent) return;
+  fputs("  ", stderr);
+  st->tcol = 2;
+  st->tindent = 0;
+}
+
+static void think_word(Stream *st, int width) {
+  if (!st->tword.n) return;
+  int room = width - 2;
+  if (room < 20) room = 20;
+  if (st->tcol > 2 && st->tcol + (int)st->tword.n > room) {
+    fputc('\n', stderr);
+    st->tindent = 1;
+    st->tcol = 0;
+  }
+  think_indent(st);
+  fwrite(st->tword.p, 1, st->tword.n, stderr);
+  st->tcol += (int)st->tword.n;
+  st->tword.n = 0;
+}
+
+static void think_put(Stream *st, const char *s, size_t n) {
+  int width = term_width();
+  for (size_t i = 0; i < n; i++) {
+    char c = s[i];
+    if (c == '\n') {
+      think_word(st, width);
+      fputc('\n', stderr);
+      st->tindent = 1; /* indent written when the line has something on it */
+      st->tcol = 0;
+    } else if (c == ' ' || c == '\t') {
+      think_word(st, width);
+      if (!st->tindent && st->tcol < width - 1) {
+        fputc(' ', stderr);
+        st->tcol++;
+      }
+    } else {
+      if (st->tword.n > 4096) think_word(st, width); /* unbroken token */
+      buf_addc(&st->tword, c);
+    }
+  }
+}
+
+/* End the thinking block: finish the line and put the terminal's colour back,
+   so grey italic cannot leak into the answer or the tool's own output. */
+void thinking_close(Stream *st) {
+  if (!st->thinking_open) return;
+  think_word(st, term_width());
+  fputc('\n', stderr);
+  fputs(C_RST, stderr);
+  fflush(stderr);
+  st->thinking_open = 0;
+  st->need_nl = 0;
+}
+
+static void show_reasoning(Stream *st, const char *v, size_t n) {
+  if (g_quiet) return;
+  if (!st->have_reasoning) {
+    st->have_reasoning = 1;
+    fputs(C_THINK_H, stderr);
+    fputs("  thinking", stderr);
+    fputs(C_RST, stderr);
+    fputc('\n', stderr);
+    fputs(C_THINK, stderr);
+    st->thinking_open = 1;
+    st->tindent = 1;
+  }
+  size_t prev = st->reasoning.n;
+  jdec(&st->reasoning, v, n);
+  think_put(st, st->reasoning.p + prev, st->reasoning.n - prev);
+  fflush(stderr);
+  st->need_nl = 1;
+}
+
+/* Release one conversation entry, including any tool calls it carries. */
+void msg_free(Msg *m) {
+  free(m->role);
+  free(m->content);
+  free(m->tool_call_id);
+  if (m->tcs) {
+    for (int i = 0; i < m->ntc; i++) {
+      free(m->tcs[i].id);
+      free(m->tcs[i].name);
+      buf_free(&m->tcs[i].args);
+    }
+    free(m->tcs);
+  }
+  memset(m, 0, sizeof *m);
+}
+
+void stream_free(Stream *st) {
+  buf_free(&st->content);
+  buf_free(&st->reasoning);
+  buf_free(&st->line);
+  buf_free(&st->raw);
+  buf_free(&st->tword);
+  for (int i = 0; i < st->ntc; i++) {
+    free(st->tc[i].id);
+    free(st->tc[i].name);
+    buf_free(&st->tc[i].args);
+  }
+}
+
+static void handle_chunk(Stream *st, const char *j) {
+  const char *v;
+  size_t n;
+  st->t_last = now_s();
+
+  /* DeepSeek's own field is reasoning_content; OpenRouter normalises the same
+     stream to "reasoning". */
+  if (jfield(j, "\"reasoning_content\":", &v, &n) ||
+      jfield(j, "\"reasoning\":", &v, &n))
+    show_reasoning(st, v, n);
+
+  if (jfield(j, "\"content\":", &v, &n)) {
+    size_t prev = st->content.n;
+    jdec(&st->content, v, n);
+    if (st->content.n > prev) {
+      if (!st->have_content) {
+        st->have_content = 1;
+        thinking_close(st);
+      }
+      fwrite(st->content.p + prev, 1, st->content.n - prev, stdout);
+      fflush(stdout);
+    }
+  }
+
+  /* A single delta may carry several calls: walk every "index" and read
+     id/name/arguments out of that call's own slice of the delta. */
+  const char *tc = strstr(j, "\"tool_calls\":");
+  if (tc) {
+    const char *end = j + strlen(j);
+    const char *ip = strstr(tc, "\"index\":");
+    for (;;) {
+      int idx = 0;
+      const char *seg_end;
+      if (ip) {
+        idx = (int)strtol(ip + 8, NULL, 10);
+        const char *next = strstr(ip + 8, "\"index\":");
+        seg_end = next ? next : end;
+      } else {
+        seg_end = end; /* no index at all: the whole delta is one call */
+      }
+
+      if (idx < 0) idx = 0;
+      if (idx >= MAX_TOOL_CALLS) {
+        st->overflow = 1;
+        return;
+      }
+      while (st->ntc <= idx) memset(&st->tc[st->ntc++], 0, sizeof(ToolCall));
+      ToolCall *t = &st->tc[idx];
+
+      char *seg = strndup(ip ? ip : tc, (size_t)(seg_end - (ip ? ip : tc)));
+      if (!seg) die("out of memory");
+      if (!t->id && jfield(seg, "\"id\":", &v, &n)) {
+        buf b = {0};
+        jdec(&b, v, n);
+        t->id = b.p ? b.p : xstrdup("");
+      }
+      if (!t->name && jfield(seg, "\"name\":", &v, &n)) {
+        buf b = {0};
+        jdec(&b, v, n);
+        t->name = b.p ? b.p : xstrdup("");
+      }
+      if (jfield(seg, "\"arguments\":", &v, &n)) buf_add(&t->args, v, n);
+      free(seg);
+
+      if (!ip || !strstr(ip + 8, "\"index\":")) break;
+      ip = strstr(ip + 8, "\"index\":");
+    }
+  }
+
+  if (jfield(j, "\"finish_reason\":", &v, &n)) {
+    buf b = {0};
+    jdec(&b, v, n);
+    snprintf(st->finish_reason, sizeof st->finish_reason, "%s", b.p ? b.p : "");
+    buf_free(&b);
+  }
+
+  const char *u = jkey(j, "\"usage\":");
+  if (u && *u == '{') {
+    st->have_usage = 1;
+    st->ptok = jnum(u, "\"prompt_tokens\":", st->ptok);
+    st->ctok = jnum(u, "\"completion_tokens\":", st->ctok);
+    st->rtok = jnum(u, "\"reasoning_tokens\":", st->rtok);
+    st->cached = jnum(u, "\"cached_tokens\":", st->cached);
+    st->cost = jdbl(u, "\"cost\":", st->cost);
+  }
+}
+
+static void handle_line(Stream *st) {
+  if (st->line.n == 0 || !st->line.p) return;
+  if (st->line.p[st->line.n - 1] == '\r') st->line.n--;
+  st->line.p[st->line.n] = 0;
+
+  if (st->line.n >= 6 && !memcmp(st->line.p, "data: ", 6)) {
+    const char *j = st->line.p + 6;
+    if (!strcmp(j, "[DONE]")) {
+      st->done = 1;
+      return;
+    }
+    if (!st->t_first) st->t_first = now_s();
+    if (*j == '{') handle_chunk(st, j);
+    return;
+  }
+  if (st->line.n >= 6 && !memcmp(st->line.p, "event:", 6)) return;
+  if (st->line.p[0] == ':') return; /* SSE comment / keepalive */
+  buf_add(&st->raw, st->line.p, st->line.n);
+  buf_addc(&st->raw, '\n');
+}
+
+static size_t sse_write(char *ptr, size_t sz, size_t nm, void *ud);
+
+int api_init(const char *base, const char *key, int quiet) {
+  g_curl = curl_easy_init();
+  if (!g_curl) die("curl_easy_init failed");
+  g_multi = curl_multi_init();
+  if (!g_multi) die("curl_multi_init failed");
+
+  static char auth[1024];
+  snprintf(auth, sizeof auth, "Authorization: Bearer %s", key);
+  struct curl_slist *h = NULL;
+  h = curl_slist_append(h, "Content-Type: application/json");
+  h = curl_slist_append(h, "Accept: text/event-stream");
+  h = curl_slist_append(h, auth);
+
+  static char url[1024];
+  snprintf(url, sizeof url, "%s/chat/completions", base);
+
+  curl_easy_setopt(g_curl, CURLOPT_URL, url);
+  curl_easy_setopt(g_curl, CURLOPT_HTTPHEADER, h);
+  curl_easy_setopt(g_curl, CURLOPT_POST, 1L);
+  curl_easy_setopt(g_curl, CURLOPT_WRITEFUNCTION, sse_write);
+  curl_easy_setopt(g_curl, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(g_curl, CURLOPT_CONNECTTIMEOUT, 15L);
+  curl_easy_setopt(g_curl, CURLOPT_TCP_KEEPALIVE, 1L);
+  curl_easy_setopt(g_curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
+  curl_easy_setopt(g_curl, CURLOPT_BUFFERSIZE, (long)(1 << 16));
+  curl_easy_setopt(g_curl, CURLOPT_TCP_FASTOPEN, 1L);
+  g_quiet = quiet;
+  return 0;
+}
+
+static size_t sse_write(char *ptr, size_t sz, size_t nm, void *ud) {
+  Stream *st = ud;
+  size_t n = sz * nm;
+  while (n) {
+    const char *nl = memchr(ptr, '\n', n);
+    size_t chunk = nl ? (size_t)(nl - ptr) : n;
+    if (chunk) buf_add(&st->line, ptr, chunk);
+    if (!nl) break;
+    handle_line(st);
+    st->line.n = 0;
+    if (st->line.p) st->line.p[0] = 0;
+    ptr += chunk + 1;
+    n -= chunk + 1;
+  }
+  return sz * nm;
+}
+
+int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
+  g_body.n = 0;
+  if (g_body.p) g_body.p[0] = 0;
+
+  buf_adds(&g_body, "{\"model\":\"" MODEL_ID "\",\"stream\":true,"
+                    "\"stream_options\":{\"include_usage\":true},\"messages\":[");
+  for (int i = 0; i < nmsgs; i++) {
+    const Msg *m = &msgs[i];
+    if (i) buf_addc(&g_body, ',');
+    buf_adds(&g_body, "{\"role\":\"");
+    buf_adds(&g_body, m->role);
+    buf_addc(&g_body, '"');
+    if (m->content) {
+      buf_adds(&g_body, ",\"content\":\"");
+      json_escape(&g_body, m->content, strlen(m->content));
+      buf_addc(&g_body, '"');
+    } else {
+      buf_adds(&g_body, ",\"content\":null");
+    }
+    /* reasoning_content is never sent back: the API rejects it in input,
+       and where it is accepted it doubles the input token count. */
+    if (m->tcs && m->ntc) {
+      buf_adds(&g_body, ",\"tool_calls\":[");
+      for (int k = 0; k < m->ntc; k++) {
+        ToolCall *t = &m->tcs[k];
+        if (k) buf_addc(&g_body, ',');
+        buf_adds(&g_body, "{\"id\":\"");
+        json_escape(&g_body, t->id ? t->id : "", t->id ? strlen(t->id) : 0);
+        buf_adds(&g_body, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+        json_escape(&g_body, t->name ? t->name : "bash", t->name ? strlen(t->name) : 4);
+        buf_adds(&g_body, "\",\"arguments\":\"");
+        buf_add(&g_body, t->args.p ? t->args.p : "", t->args.n); /* already escaped */
+        buf_adds(&g_body, "\"}}");
+      }
+      buf_addc(&g_body, ']');
+    }
+    if (m->tool_call_id) {
+      buf_adds(&g_body, ",\"tool_call_id\":\"");
+      json_escape(&g_body, m->tool_call_id, strlen(m->tool_call_id));
+      buf_addc(&g_body, '"');
+    }
+    buf_addc(&g_body, '}');
+  }
+  buf_adds(&g_body, "],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",");
+  buf_adds(&g_body, "\"description\":\"");
+  json_escape(&g_body, bash_tool_desc(), strlen(bash_tool_desc()));
+  buf_adds(&g_body, "\",\"parameters\":");
+  bash_tool_params(&g_body);
+  buf_adds(&g_body, "}}]}");
+
+  curl_easy_setopt(g_curl, CURLOPT_POSTFIELDS, g_body.p);
+  curl_easy_setopt(g_curl, CURLOPT_POSTFIELDSIZE, (long)g_body.n);
+  curl_easy_setopt(g_curl, CURLOPT_WRITEDATA, st);
+
+  CURLMcode mc = curl_multi_add_handle(g_multi, g_curl);
+  if (mc != CURLM_OK) {
+    ewf(C_ERR, "[curl] %s\n", curl_multi_strerror(mc));
+    return -1;
+  }
+
+  int running = 1, cancelled = 0;
+  while (running && !cancelled) {
+    mc = curl_multi_perform(g_multi, &running);
+    if (mc != CURLM_OK) {
+      ewf(C_ERR, "[curl] %s\n", curl_multi_strerror(mc));
+      break;
+    }
+    if (!running) break;
+    if (g_cancel) {
+      cancelled = 1;
+      break;
+    }
+
+    /* wait on the transfer, and on stdin so ESC lands mid-stream */
+    struct curl_waitfd wfd;
+    memset(&wfd, 0, sizeof wfd);
+    unsigned nfd = 0;
+    if (tty_raw()) {
+      wfd.fd = 0;
+      wfd.events = CURL_WAIT_POLLIN;
+      nfd = 1;
+    }
+    int numfds = 0;
+    mc = curl_multi_poll(g_multi, &wfd, nfd, 100, &numfds);
+    if (mc != CURLM_OK) {
+      ewf(C_ERR, "[curl] %s\n", curl_multi_strerror(mc));
+      break;
+    }
+    if (g_cancel) {
+      cancelled = 1;
+      break;
+    }
+    if (nfd && (wfd.revents & CURL_WAIT_POLLIN)) {
+      int esc = 0;
+      key_poll(0, &esc);
+      if (esc) cancelled = 1;
+    }
+  }
+  curl_multi_remove_handle(g_multi, g_curl);
+  if (st->line.n) handle_line(st); /* flush a final line sent without \n */
+  st->done = 1;
+  if (cancelled) return -2;
+
+  long http = 0;
+  curl_easy_getinfo(g_curl, CURLINFO_RESPONSE_CODE, &http);
+
+  if (mc != CURLM_OK) return -1;
+  {
+    const char *errm = "\"error\":";
+    if (st->raw.p && strstr(st->raw.p, errm)) {
+      /* an error body, whether or not the status said so */
+      if (http == 200) ewf(C_ERR, "[http 200 with error]\n");
+      if (st->raw.n) fprintf(stderr, "%s\n", st->raw.p);
+      return -1;
+    }
+  }
+  if (http != 200) {
+    ewf(C_ERR, "[http %ld]\n", http);
+    if (st->raw.n) fprintf(stderr, "%s\n", st->raw.p);
+    else if (st->content.n) fprintf(stderr, "%s\n", st->content.p);
+    return -1;
+  }
+  return 0;
+}

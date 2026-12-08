@@ -1,0 +1,38 @@
+/* ui.h -- what the human sees between turns: the three-line footer, the
+   prompt, the query history and the line editor. */
+#ifndef CHAT_UI_H
+#define CHAT_UI_H
+
+#include <stddef.h>
+
+/* Everything the footer reports, accumulated over the session. */
+typedef struct {
+  long in, out, reason, cached, ctx; /* tokens; ctx = last prompt size */
+  double cost;                       /* USD, as the API reported it */
+  double ttft, tok_s;                /* last turn */
+  long turn_out;
+  int cancelled;
+  int reqs, calls;                   /* this session's requests and tool runs */
+} FooterStats;
+
+/* The footer on its own lines (one-shot mode, piped stdin). */
+void footer_put(const FooterStats *fs);
+
+/* Prompt on the current row, footer underneath it. */
+void draw_prompt(const FooterStats *fs);
+
+/* After Enter: wipe the prompt rows and reprint the line (NULL = it was
+   empty). Keeps escape junk out of the transcript and redraws cleanly. */
+void prompt_done(const char *text);
+
+/* Read one line on a terminal: type, backspace, ^U, ^D, Up/Down through
+   earlier queries. Returns the length, or -1 on EOF. */
+ptrdiff_t read_line_ui(char **out, size_t *cap, const FooterStats *fs);
+
+/* Strip escape sequences from a line read without the editor (piped stdin). */
+void sanitize_line(char *s);
+
+void hist_push(const char *line);
+void hist_free(void);
+
+#endif
