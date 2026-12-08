@@ -4,3 +4,4 @@ tests/test
 *.o
 *.d
 core.*
+chat-asan

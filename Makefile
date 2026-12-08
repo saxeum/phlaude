@@ -29,12 +29,9 @@ test: tests/test.c $(filter-out chat.o,$(OBJ))
 	  $(filter-out chat.o,$(OBJ)) $(LDLIBS)
 	./tests/test
 
-e2e: chat
-	python3 tests/e2e.py
-
 clean:
 	rm -f chat chat-debug tests/test *.o src/*.o *.d src/*.d tests/*.d
 
 -include $(OBJ:.o=.d)
 
-.PHONY: native debug test e2e clean
+.PHONY: native debug test clean

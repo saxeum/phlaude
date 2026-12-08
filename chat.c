@@ -10,11 +10,18 @@
  *   src/ui.c     footer, prompt, query history, line editor
  *   src/api.c    wire types, request building, SSE parsing, usage and cost
  *   src/bash.c   the tool: run it, log it, hand back its head and tail
+ *   src/panes.c  experimental Herdr pane view (--panes)
  *
  * Thinking is echoed live in grey italic; tool output is echoed as it is
  * produced; each turn ends with the footer reporting tokens, cache, cost,
  * context and speed. ESC interrupts a turn (stream or command) and returns to
  * the prompt, where Up/Down walk earlier queries.
+ *
+ * --panes is experimental: inside a Herdr pane it splits off two extra panes,
+ * reasoning in the top-right and live command output in the bottom-right, so a
+ * long tool run cannot scroll the conversation away. Off unless asked for;
+ * when Herdr is not detected it declines and the default inline display
+ * stands.
  *
  * build: make
  */
@@ -32,6 +39,7 @@
 #include "src/api.h"
 #include "src/bash.h"
 #include "src/json.h"
+#include "src/panes.h"
 #include "src/tty.h"
 #include "src/ui.h"
 #include "src/util.h"
@@ -121,9 +129,23 @@ static int run_tool_turn(Msg *m) {
       char logpath[4200];
       snprintf(logpath, sizeof logpath, "%s/%d-%d.log", log_dir(), (int)getpid(),
                ++seq);
-      fprintf(stderr, "%s\n[bash] %s\n", C_TOOL, a.description ? a.description : "");
-      fprintf(stderr, "$ %s%s", a.command, C_RST);
-      fputc('\n', stderr);
+      /* The [bash] header belongs to the conversation; the command line and
+         its output belong to the tool pane when it is up. */
+      fprintf(stderr, "%s[bash] %s%s\n", C_TOOL,
+              a.description ? a.description : "", C_RST);
+      if (panes_active()) {
+        buf c = {0};
+        buf_adds(&c, C_TOOL);
+        buf_adds(&c, "$ ");
+        buf_adds(&c, a.command);
+        buf_adds(&c, C_RST);
+        buf_addc(&c, '\n');
+        panes_tool(c.p, c.n);
+        buf_free(&c);
+      } else {
+        fprintf(stderr, "$ %s%s", a.command, C_RST);
+        fputc('\n', stderr);
+      }
       fflush(stderr);
       if (run_bash(a.command, a.async_ms, logpath, &result)) interrupted = 1;
       bash_args_free(&a);
@@ -303,7 +325,7 @@ int main(int argc, char **argv) {
   g_ui = isatty(0) && isatty(1) && isatty(2);
   atexit(tty_restore);
 
-  int quiet = 0, one_shot = 0;
+  int quiet = 0, one_shot = 0, want_panes = 0;
   buf prompt = {0};
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
@@ -314,8 +336,11 @@ int main(int argc, char **argv) {
               "  no arguments   interactive session (/reset, /exit)\n"
               "  prompt ...     one-shot: run the turn and exit\n"
               "  -q, --quiet    hide the model's reasoning\n"
+              "  --panes        experimental: reasoning and tool output in\n"
+              "                 Herdr panes beside this one\n"
               "\n"
-              "ESC interrupts a turn and returns to the prompt.\n"
+              "ESC interrupts a turn and returns to the prompt (with --panes the\n"
+              "line editor is off; ^C still cancels a running command).\n"
               "Model: " MODEL_NAME " via OpenRouter. Key: $" KEY_NAME
               " or ~/.env.\n"
               "Commands run unsandboxed as you; output goes to "
@@ -325,6 +350,8 @@ int main(int argc, char **argv) {
       return 0;
     } else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) {
       quiet = 1;
+    } else if (!strcmp(a, "--panes")) {
+      want_panes = 1;
     } else if (!strcmp(a, "--")) {
       for (i++; i < argc; i++) {
         if (prompt.n) buf_addc(&prompt, ' ');
@@ -356,6 +383,10 @@ int main(int argc, char **argv) {
 
   if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) die("curl_global_init failed");
   api_init(base, key, quiet);
+  if (want_panes && panes_init()) {
+    g_ui = 0; /* the pane view owns its own layout; keep the plain prompt */
+    atexit(panes_close);
+  }
 
   /* system prompt: stable prefix, so the prompt cache keeps hitting */
   char *cwd = getcwd(NULL, 0);

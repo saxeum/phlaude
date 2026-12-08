@@ -12,6 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "panes.h"
 #include "tty.h"
 
 static int g_cbreak;
@@ -86,6 +87,9 @@ void tty_cbreak(void) {
   sa.sa_handler = on_sigint;
   sigaction(SIGINT, &sa, NULL);
 
+  /* With the pane view on, stdin belongs to the terminal's own line editor:
+     chat reads whole cooked lines and never competes for a keystroke. */
+  if (panes_active()) return;
   if (g_cbreak || !isatty(0)) return;
   if (tcgetattr(0, &g_tio) < 0) return;
   struct termios t = g_tio;
@@ -106,7 +110,7 @@ void tty_cooked(void) {
    During a turn the keyboard is a single control: typeahead is discarded, so
    a stray key cannot leak into the next prompt. */
 int key_poll(int timeout_ms, int *esc) {
-  if (!isatty(0)) return 0;
+  if (panes_active() || !isatty(0)) return 0;
   struct pollfd p;
   p.fd = 0;
   p.events = POLLIN;

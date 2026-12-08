@@ -5,6 +5,25 @@ Scope: all 1317 lines of `chat.c`, plus `Makefile`. Built with
 mock SSE server. Nothing was changed in the working tree; patches below were
 tested on a copy under `/tmp/mocktest`.
 
+> **Status (2026-12-08).** Every verified bug and most of the polish items are
+> fixed in the module tree (`chat.c` + `src/*.c`). The mock SSE server the review
+> asked for was implemented as a Python harness (`tests/mock.py` + `tests/e2e.py`,
+> `make e2e`); it has since been deleted. Offline coverage is the C unit suite in
+> `tests/test.c` (`make test`).
+>
+> **#1 now has a regression test.** The SSE line-splitter was exposed as
+> `sse_feed()` (`src/api.[ch]`), so `tests/test_sse_tool_calls()` drives the real
+> `handle_line`/`handle_chunk` path with no socket: it feeds a one-delta/two-call
+> stream (the review's exact reproduction), arguments split across deltas, and a
+> delta split mid-read. Verified to fail against the pre-fix parser (`st.ntc ==
+> 1`, the second call dropped) and pass after. The multi-call fix was also
+> re-checked end-to-end against a throwaway SSE mock: both `echo ONE`/`echo TWO`
+> ran and the follow-up request carried both `a1`/`b2` tool results.
+>
+> The empty-response path (#2) still has no regression test; `tests/test.c`
+> covers the parser but not the retry/history logic in `chat.c`. A C or shell
+> stand-in for the mock server would close that remaining gap.
+
 ## Verified bugs
 
 ### 1. Multiple tool calls in one SSE delta are silently dropped (serious)
@@ -137,5 +156,7 @@ model.
 
 ## Suggestion
 
-Add the mock SSE server as `tests/` -- it caught #1 and #2 in minutes. It
-currently lives at `/tmp/mocktest/`.
+Add the mock SSE server as `tests/` -- it caught #1 and #2 in minutes. The
+Python version that once lived here was removed; a C or shell stand-in would keep
+the SSE-parser and empty-response fixes covered without dragging in a Python
+dependency.

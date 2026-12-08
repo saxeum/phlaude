@@ -12,6 +12,7 @@
 
 #include "bash.h"
 #include "json.h"
+#include "panes.h"
 #include "tty.h"
 
 /* Upper bound on what one command may put into the conversation. */
@@ -207,7 +208,10 @@ static void echo_filtered(int *state, const char *s, size_t n) {
     if (c == '\n' || c == '\t' || c == '\r' || (c >= 0x20 && c != 0x7f))
       buf_addc(&o, (char)c);
   }
-  if (o.n) (void)!write(1, o.p, o.n);
+  if (o.n) {
+    if (panes_active()) panes_tool(o.p, o.n);
+    else (void)!write(1, o.p, o.n);
+  }
   buf_free(&o);
 }
 

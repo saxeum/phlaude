@@ -16,6 +16,7 @@
 #include "../src/api.h"
 #include "../src/bash.h"
 #include "../src/json.h"
+#include "../src/panes.h"
 #include "../src/tty.h"
 #include "../src/util.h"
 
@@ -123,6 +124,77 @@ static void test_json_write(void) {
   json_escape(&b, "a\"b\\c\nd\te", 9);
   CHECK_STR(b.p, "a\\\"b\\\\c\\nd\\te");
   buf_free(&b);
+}
+
+/* The SSE parser, driven without a socket. The serious bug was that a single
+   delta carrying two tool calls kept only the first: the model issued two
+   commands and one vanished. sse_feed() runs the real handle_line/handle_chunk
+   path, so this catches a regression on the exact wire shape. */
+static void test_sse_tool_calls(void) {
+  Stream st;
+  memset(&st, 0, sizeof st);
+
+  /* one delta, two tool calls -- the review's reproduction */
+  const char *sse =
+      "data: {\"choices\":[{\"delta\":{\"tool_calls\":["
+      "{\"index\":0,\"id\":\"a1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"bash\","
+        "\"arguments\":\"{\\\"command\\\":\\\"echo ONE\\\"}\"}},"
+      "{\"index\":1,\"id\":\"b2\",\"type\":\"function\","
+        "\"function\":{\"name\":\"bash\","
+        "\"arguments\":\"{\\\"command\\\":\\\"echo TWO\\\"}\"}}"
+      "]}}]}\n"
+      "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n"
+      "data: [DONE]\n";
+  sse_feed(&st, sse, strlen(sse));
+
+  CHECK(st.done == 1);
+  CHECK_STR(st.finish_reason, "tool_calls");
+  CHECK(st.ntc == 2);
+  if (st.ntc == 2) {
+    CHECK_STR(st.tc[0].id, "a1");
+    CHECK_STR(st.tc[0].name, "bash");
+    CHECK(st.tc[0].args.n && strstr(st.tc[0].args.p, "echo ONE"));
+    CHECK_STR(st.tc[1].id, "b2");
+    CHECK_STR(st.tc[1].name, "bash");
+    CHECK(st.tc[1].args.n && strstr(st.tc[1].args.p, "echo TWO"));
+  }
+  stream_free(&st);
+
+  /* arguments streamed across deltas: the id/name arrive first, the argument
+     fragments later, and the second delta repeats only the index */
+  Stream st2;
+  memset(&st2, 0, sizeof st2);
+  const char *p1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":["
+                   "{\"index\":0,\"id\":\"x\",\"function\":"
+                   "{\"name\":\"bash\",\"arguments\":\"{\\\"comm\"}}]}}]}\n";
+  const char *p2 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":["
+                   "{\"index\":0,\"function\":{\"arguments\":"
+                   "\"and\\\":\\\"ls\\\"}\"}}]}}]}\n";
+  sse_feed(&st2, p1, strlen(p1));
+  sse_feed(&st2, p2, strlen(p2));
+  CHECK(st2.ntc == 1);
+  if (st2.ntc == 1) {
+    CHECK_STR(st2.tc[0].id, "x");
+    char *a = strndup(st2.tc[0].args.p, st2.tc[0].args.n);
+    CHECK(a && strstr(a, "command"));
+    CHECK(a && strstr(a, "ls"));
+    free(a);
+  }
+  stream_free(&st2);
+
+  /* a delta split across two reads must not lose or double a call */
+  Stream st3;
+  memset(&st3, 0, sizeof st3);
+  const char *whole = "data: {\"choices\":[{\"delta\":{\"tool_calls\":["
+                      "{\"index\":0,\"id\":\"z\",\"function\":"
+                      "{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}\n";
+  size_t half = strlen(whole) / 2;
+  sse_feed(&st3, whole, half);
+  sse_feed(&st3, whole + half, strlen(whole) - half);
+  CHECK(st3.ntc == 1);
+  if (st3.ntc == 1) CHECK_STR(st3.tc[0].id, "z");
+  stream_free(&st3);
 }
 
 static void test_columns(void) {
@@ -234,17 +306,33 @@ static void test_tool_schema(void) {
   buf_free(&p);
 }
 
+static void test_pane_id(void) {
+  char id[64];
+  /* the shape `herdr pane split`/`current` returns, with fields before it */
+  const char *j = "{\"result\":{\"pane\":{\"agent_status\":\"unknown\","
+                  "\"pane_id\":\"wQ:pF\",\"type\":\"pane_info\"}}}";
+  CHECK(herdr_parse_pane_id(j, id, sizeof id) == 0);
+  CHECK_STR(id, "wQ:pF");
+  /* no id present: refuse rather than invent a pane */
+  CHECK(herdr_parse_pane_id("{\"result\":{\"type\":\"ok\"}}", id, sizeof id) < 0);
+  /* an id too long for the buffer is refused, not truncated */
+  CHECK(herdr_parse_pane_id("{\"pane_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}",
+                            id, 8) < 0);
+}
+
 int main(void) {
   test_buf();
   test_env_file();
   test_json_read();
   test_json_write();
+  test_sse_tool_calls();
   test_columns();
   test_ansi();
   test_bash_args();
   test_log_summary();
   test_cap_result();
   test_tool_schema();
+  test_pane_id();
 
   if (fails) {
     printf("%d check(s) failed\n", fails);

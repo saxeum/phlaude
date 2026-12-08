@@ -57,6 +57,11 @@ void thinking_close(Stream *st);
 /* Is the terminal in raw mode? The stream waits on stdin only then. */
 int tty_raw(void);
 
+/* Feed raw SSE bytes into st, splitting on newlines and parsing each data:
+   line. The curl write callback wraps this; the unit tests call it directly
+   to exercise the SSE parser with no socket. */
+void sse_feed(Stream *st, const char *ptr, size_t n);
+
 /* Point the client at base with key; quiet hides the reasoning stream. */
 int api_init(const char *base, const char *key, int quiet);
 

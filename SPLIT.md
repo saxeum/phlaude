@@ -2,8 +2,9 @@
 > `src/{util,json,tty,ui,api,bash}`. Not the 24-file layout below — the
 > per-module externs it proposes buy nothing at this size (LTO re-optimises
 > everything at link, so a module edit saves ~0.2s, not a rebuild), and its
-> test seams are met by `tests/test.c` + `tests/e2e.py` instead. Kept for the
-> dependency analysis, which is what made the split safe.
+> test seams are met by `tests/test.c` (`make test`) instead. (An e2e harness
+> lived here for a while; it was removed.) Kept for the dependency analysis,
+> which is what made the split safe.
 
 # Splitting `chat.c` into modules
 
@@ -252,12 +253,13 @@ increasing cost:
    pipe), pass its fd, assert the head/tail/omission markers. These are pure
    today except for being `static`; just un-static them and declare in
    `bash.h`. This is where REVIEW.md items like the `MAX_PART` truncation and
-   the O(filesize) line count can be pinned by a test.
+   the O(filesize) line count can be pinned by a test. (Several of these now
+   are: `tests/test.c` covers `log_summary` and `cap_result`.)
 3. **SSE parser without a socket.** Split `handle_line` into a pure
    `sse_feed(Stream*, const char*, size_t)`; `sse_write` (the curl callback)
-   becomes a one-line adapter. Then the `tests/` mock server from REVIEW.md —
-   or, cheaper, replaying captured SSE bytes through `sse_feed` — can assert
-   the "two tool calls in one delta" bug (#1) and the empty-response bug (#2)
+   becomes a one-line adapter. Then a `tests/` mock server (see REVIEW.md), or
+   cheaper, replaying captured SSE bytes through `sse_feed`, can assert the
+   "two tool calls in one delta" bug (#1) and the empty-response bug (#2)
    directly, with no network.
 4. **Loop with a fake stream.** `agent_turn` only calls `stream_request`,
    `run_tool_turn` (→ `run_bash`), `history`, `stats`, `ui`. Give `api.h` a

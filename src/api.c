@@ -8,6 +8,7 @@
 
 #include "api.h"
 #include "bash.h"
+#include "panes.h"
 #include "json.h"
 #include "tty.h"
 
@@ -66,6 +67,7 @@ static void think_put(Stream *st, const char *s, size_t n) {
 /* End the thinking block: finish the line and put the terminal's colour back,
    so grey italic cannot leak into the answer or the tool's own output. */
 void thinking_close(Stream *st) {
+  if (panes_active()) return; /* nothing was drawn inline to close */
   if (!st->thinking_open) return;
   think_word(st, term_width());
   fputc('\n', stderr);
@@ -77,6 +79,15 @@ void thinking_close(Stream *st) {
 
 static void show_reasoning(Stream *st, const char *v, size_t n) {
   if (g_quiet) return;
+  /* With the pane view, the reasoning belongs in its own pane: decode into the
+     same buffer the transcript would use, then hand the new bytes to the pane
+     and print nothing here. */
+  if (panes_active()) {
+    size_t prev = st->reasoning.n;
+    jdec(&st->reasoning, v, n);
+    panes_think(st->reasoning.p + prev, st->reasoning.n - prev);
+    return;
+  }
   if (!st->have_reasoning) {
     st->have_reasoning = 1;
     fputs(C_THINK_H, stderr);
@@ -276,13 +287,21 @@ int api_init(const char *base, const char *key, int quiet) {
   curl_easy_setopt(g_curl, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_2TLS);
   curl_easy_setopt(g_curl, CURLOPT_BUFFERSIZE, (long)(1 << 16));
   curl_easy_setopt(g_curl, CURLOPT_TCP_FASTOPEN, 1L);
+  /* Abort a stream that stops delivering: a provider that accepts the request
+     then goes silent must not pin the client until the user kills it. Under
+     1 byte/s for 60s is a stalled connection, not a slow model; the hard cap
+     bounds a stream that dribbles just enough to reset the low-speed clock. */
+  curl_easy_setopt(g_curl, CURLOPT_LOW_SPEED_LIMIT, 1L);
+  curl_easy_setopt(g_curl, CURLOPT_LOW_SPEED_TIME, 60L);
+  curl_easy_setopt(g_curl, CURLOPT_TIMEOUT, 600L);
   g_quiet = quiet;
   return 0;
 }
 
-static size_t sse_write(char *ptr, size_t sz, size_t nm, void *ud) {
-  Stream *st = ud;
-  size_t n = sz * nm;
+/* Feed raw SSE bytes: split on newlines and hand each complete line to
+   handle_line. Exposed so the offline unit tests can drive the parser without
+   a socket; the curl write callback is a thin wrapper over it. */
+void sse_feed(Stream *st, const char *ptr, size_t n) {
   while (n) {
     const char *nl = memchr(ptr, '\n', n);
     size_t chunk = nl ? (size_t)(nl - ptr) : n;
@@ -294,6 +313,10 @@ static size_t sse_write(char *ptr, size_t sz, size_t nm, void *ud) {
     ptr += chunk + 1;
     n -= chunk + 1;
   }
+}
+
+static size_t sse_write(char *ptr, size_t sz, size_t nm, void *ud) {
+  sse_feed(ud, ptr, sz * nm);
   return sz * nm;
 }
 
@@ -358,6 +381,7 @@ int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
   }
 
   int running = 1, cancelled = 0;
+  CURLcode cerr = CURLE_OK;
   while (running && !cancelled) {
     mc = curl_multi_perform(g_multi, &running);
     if (mc != CURLM_OK) {
@@ -395,6 +419,16 @@ int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
       if (esc) cancelled = 1;
     }
   }
+  /* The transfer's own result: read it off the multi stack before the handle
+     is removed. A stalled stream lands here as CURLE_OPERATION_TIMEDOUT. */
+  if (!cancelled && !running) {
+    int left = 0;
+    CURLMsg *m;
+    while ((m = curl_multi_info_read(g_multi, &left))) {
+      if (m->msg == CURLMSG_DONE && m->easy_handle == g_curl)
+        cerr = m->data.result;
+    }
+  }
   curl_multi_remove_handle(g_multi, g_curl);
   if (st->line.n) handle_line(st); /* flush a final line sent without \n */
   st->done = 1;
@@ -404,6 +438,12 @@ int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
   curl_easy_getinfo(g_curl, CURLINFO_RESPONSE_CODE, &http);
 
   if (mc != CURLM_OK) return -1;
+  if (cerr != CURLE_OK) {
+    ewf(C_ERR, "[curl] %s\n", curl_easy_strerror(cerr));
+    if (st->raw.n) fprintf(stderr, "%s\n", st->raw.p);
+    else if (st->content.n) fprintf(stderr, "%s\n", st->content.p);
+    return -1;
+  }
   {
     const char *errm = "\"error\":";
     if (st->raw.p && strstr(st->raw.p, errm)) {
