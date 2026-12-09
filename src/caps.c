@@ -85,6 +85,16 @@ void cap_cuu(buf *b, int n) {
   if (capstr("cuu")) emitn(b, "cuu", (long)n, 0);
   else buf_addf(b, "\033[%dA", n);
 }
+void cap_cub(buf *b, int n) {
+  if (n <= 0) return;
+  if (capstr("cub")) emitn(b, "cub", (long)n, 0);
+  else buf_addf(b, "\033[%dD", n);
+}
+void cap_cuf(buf *b, int n) {
+  if (n <= 0) return;
+  if (capstr("cuf")) emitn(b, "cuf", (long)n, 0);
+  else buf_addf(b, "\033[%dC", n);
+}
 void cap_el(buf *b) { emit_or(b, "el", "\033[K"); }
 void cap_ed(buf *b) { emit_or(b, "ed", "\033[J"); }
 void cap_sc(buf *b) { emit_or(b, "sc", "\0337"); }

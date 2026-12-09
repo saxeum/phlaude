@@ -97,13 +97,6 @@ static int open_write(const char *fifo) {
 
 int panes_active(void) { return g_active; }
 
-/* A prompt flag the turn loop toggles: at the prompt the terminal owns the
-   line editor (cooked reads); once a turn starts, chat takes the keyboard
-   back so a wedged tool can still be interrupted. */
-static int g_prompt;
-int panes_prompt(void) { return g_active && g_prompt; }
-void panes_prompt_set(int on) { g_prompt = on; }
-
 void panes_tool(const char *s, size_t n) {
   if (g_tool_fd < 0) return;
   ssize_t w = write(g_tool_fd, s, n);
@@ -218,7 +211,6 @@ int panes_init(void) {
     return 0;
   }
   g_active = 1;
-  g_prompt = 1; /* the first thing after init is the prompt, not a turn */
   return 1;
 }
 

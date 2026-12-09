@@ -388,15 +388,6 @@ void hist_free(void) {
   g_nhist = g_cap_hist = 0;
 }
 
-/* Drop the last character (all its UTF-8 bytes) from b. */
-static void drop_last_char(buf *b) {
-  if (!b->n) return;
-  size_t n = b->n - 1;
-  while (n > 0 && ((unsigned char)b->p[n] & 0xC0) == 0x80) n--;
-  b->n = n;
-  if (b->p) b->p[n] = 0;
-}
-
 /* Drop escape sequences and control bytes from a line of input: an arrow key
    echoed by the terminal must never become part of a user message. */
 void sanitize_line(char *s) {
@@ -449,31 +440,41 @@ void prompt_done(const char *text) {
   buf_free(&b);
 }
 
-/* While editing: wipe, then redraw the footer under a fresh prompt. */
-static void prompt_redraw(const char *text, const FooterStats *fs) {
+/* While editing: wipe, redraw the line, and park the caret at cur_bytes so a
+   Left/Right move shows where the next insert lands. cur_bytes is a byte
+   offset into text; the column is 2 (the "> " prompt) plus its display
+   width. */
+static void prompt_redraw(const char *text, size_t len, size_t cur_bytes,
+                          const FooterStats *fs) {
+  buf b = {0};
   if (g_pinned) {
-    buf tb = {0};
-    buf_addc(&tb, '\r');
-    cap_el(&tb);
-    fwrite(tb.p, 1, tb.n, stdout);
-    buf_free(&tb);
-    fputs(C_USER, stdout);
-    fputs("> ", stdout);
-    fputs(C_RST, stdout);
-    if (*text) (void)!write(1, text, strlen(text));
-    fflush(stdout);
-    return;
+    buf_addc(&b, '\r');
+    cap_el(&b);
+    buf_adds(&b, C_USER);
+    buf_adds(&b, "> ");
+    buf_adds(&b, C_RST);
+    if (len) buf_add(&b, text, len);
+    cap_cup(&b, st_tx_bottom() - 1, (int)(2 + disp_cols(text, cur_bytes)));
+  } else {
+    /* inline layout: the cursor is left at the end of the written line, so
+       step back to the caret by the columns after it */
+    prompt_rewind(text, 0);
+    draw_prompt(fs);
+    if (len) (void)!write(1, text, len);
+    cap_cub(&b, (int)(disp_cols(text, len) - disp_cols(text, cur_bytes)));
   }
-  prompt_rewind(text, 0);
-  draw_prompt(fs);
-  if (*text) (void)!write(1, text, strlen(text));
+  fflush(stdout);
+  (void)!write(1, b.p, b.n);
+  buf_free(&b);
 }
 
-/* Read one line on a terminal: type, backspace, ^U, ^D, and Up/Down to walk
-   the queries already sent. Nothing is left for the tty to echo, which is
-   also why arrow keys can no longer inject junk into a message. */
+/* Read one line on a terminal: type, backspace, ^U, ^D, Left/Right/Home/End
+   to move the caret, and Up/Down to walk the queries already sent. Nothing is
+   left for the tty to echo, which is also why arrow keys can no longer inject
+   junk into a message. */
 ptrdiff_t read_line_ui(char **out, size_t *cap, const FooterStats *fs) {
   buf b = {0};
+  size_t cur = 0;  /* caret: a byte offset into b [0..b.n] */
   buf draft = {0}; /* what was being typed before the first Up */
   int hist = -1;   /* -1: the line being typed; else an index into g_hist */
 
@@ -482,7 +483,7 @@ ptrdiff_t read_line_ui(char **out, size_t *cap, const FooterStats *fs) {
   for (;;) {
     if (tty_winch()) { /* a resize: relayout to the new height/width */
       status_on_resize();
-      prompt_redraw(b.p ? b.p : "", fs);
+      prompt_redraw(b.p ? b.p : "", b.n, cur, fs);
     }
     unsigned char c;
     if (read(0, &c, 1) != 1) {
@@ -507,29 +508,58 @@ ptrdiff_t read_line_ui(char **out, size_t *cap, const FooterStats *fs) {
       }
       continue;
     }
-    if (c == 0x7f || c == 0x08) {
-      if (b.n) {
-        drop_last_char(&b);
-        fputs("\b \b", stdout);
-        fflush(stdout);
+    if (c == 0x7f || c == 0x08) { /* backspace: delete the glyph left of the caret */
+      if (cur) {
+        size_t n = cur - 1;
+        while (n > 0 && ((unsigned char)b.p[n] & 0xC0) == 0x80) n--; /* glyph start */
+        memmove(b.p + n, b.p + cur, b.n - cur);
+        b.n -= cur - n;
+        cur = n;
+        b.p[b.n] = 0;
+        prompt_redraw(b.p, b.n, cur, fs);
       }
       continue;
     }
-    if (c == 0x15) { /* ^U */
+    if (c == 0x15) { /* ^U: clear the whole line */
       b.n = 0;
-      prompt_redraw("", fs);
+      cur = 0;
+      prompt_redraw("", 0, 0, fs);
       continue;
     }
-    if (c == 0x1b) { /* ESC, and the CSI sequences that begin with it */
-      unsigned char s[2] = {0, 0};
-      int got = 0;
+    if (c == 0x01) { cur = 0; prompt_redraw(b.p ? b.p : "", b.n, cur, fs); continue; }       /* ^A home */
+    if (c == 0x05) { cur = b.n; prompt_redraw(b.p ? b.p : "", b.n, cur, fs); continue; }     /* ^E end */
+    if (c == 0x1b) { /* ESC, and the CSI/SS3 sequences that begin with it */
+      /* Read exactly one sequence so back-to-back keys (ESC[A ESC[A) are not
+         swallowed: the second byte decides. A final byte in 0x40..0x7e ends
+         it; a parameter byte keeps the read going until the final arrives. */
+      unsigned char s[8] = {0};
+      int got = 0, fin = -1, par = 0;
       struct pollfd p = {0, POLLIN, 0};
       while (got < 2 && poll(&p, 1, 40) > 0 && read(0, &s[got], 1) == 1) got++;
+      if (got == 2 && (s[0] == '[' || s[0] == 'O')) {
+        int b = s[1];
+        if (b >= 0x40 && b <= 0x7e) {
+          fin = b;
+        } else { /* a parameter byte: keep reading to the final */
+          while (got < (int)sizeof s && poll(&p, 1, 40) > 0 &&
+                 read(0, &s[got], 1) == 1) {
+            int d = s[got++];
+            if (d >= 0x40 && d <= 0x7e) { fin = d; break; }
+            if (d >= '0' && d <= '9') par = par * 10 + (d - '0');
+          }
+        }
+      }
 
-      if (got == 2 && s[0] == '[' && (s[1] == 'A' || s[1] == 'B')) {
-        int want_up = s[1] == 'A';
-        if (want_up) {
-          if (!g_nhist) continue;
+      int home = fin == 'H' || (fin == '~' && (par == 1 || par == 7));
+      int end_ = fin == 'F' || (fin == '~' && (par == 4 || par == 8));
+
+      if (got == 1) { /* a lone ESC: clear the line */
+        b.n = 0;
+        cur = 0;
+        prompt_redraw("", 0, 0, fs);
+      } else if (fin == 'A' || fin == 'B') { /* Up/Down: walk the history */
+        int want_up = fin == 'A';
+        if (want_up && g_nhist) {
           if (hist < 0) { /* keep the half-typed line for when we come back */
             buf_free(&draft);
             draft = (buf){0};
@@ -538,26 +568,45 @@ ptrdiff_t read_line_ui(char **out, size_t *cap, const FooterStats *fs) {
           } else if (hist > 0) {
             hist--;
           }
-        } else {
-          if (hist < 0) continue;
+          buf_free(&b);
+          b = (buf){0};
+          buf_adds(&b, g_hist[hist]);
+          cur = b.n;
+          prompt_redraw(b.p, b.n, cur, fs);
+        } else if (!want_up && hist >= 0) {
           hist++;
           if (hist >= g_nhist) hist = -1;
+          buf_free(&b);
+          b = (buf){0};
+          if (hist < 0) buf_copy(&b, &draft);
+          else buf_adds(&b, g_hist[hist]);
+          cur = b.n;
+          prompt_redraw(b.p ? b.p : "", b.n, cur, fs);
         }
-        buf_free(&b);
-        b = (buf){0};
-        if (hist < 0) buf_copy(&b, &draft);
-        else buf_adds(&b, g_hist[hist]);
-        prompt_redraw(b.p ? b.p : "", fs);
-      } else if (got == 0) { /* a lone ESC clears the line */
-        b.n = 0;
-        prompt_redraw("", fs);
+      } else if (fin == 'C' && cur < b.n) { /* Right: one glyph */
+        size_t n = cur + 1;
+        while (n < b.n && ((unsigned char)b.p[n] & 0xC0) == 0x80) n++;
+        cur = n;
+        prompt_redraw(b.p, b.n, cur, fs);
+      } else if (fin == 'D' && cur) { /* Left: one glyph */
+        size_t n = cur - 1;
+        while (n > 0 && ((unsigned char)b.p[n] & 0xC0) == 0x80) n--;
+        cur = n;
+        prompt_redraw(b.p ? b.p : "", b.n, cur, fs);
+      } else if (home) { /* Home */
+        cur = 0;
+        prompt_redraw(b.p ? b.p : "", b.n, cur, fs);
+      } else if (end_) { /* End */
+        cur = b.n;
+        prompt_redraw(b.p ? b.p : "", b.n, cur, fs);
       }
+      /* any other sequence is dropped: an arrow key must never reach the line */
       continue;
     }
-    if (c >= 0x20) { /* printable: keep and echo */
-      buf_addc(&b, (char)c);
-      fputc((char)c, stdout);
-      fflush(stdout);
+    if (c >= 0x20) { /* printable: insert at the caret */
+      buf_insert(&b, cur, (char)c);
+      cur++;
+      prompt_redraw(b.p, b.n, cur, fs);
     }
   }
 

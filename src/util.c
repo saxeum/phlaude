@@ -48,6 +48,16 @@ void buf_addc(buf *b, char c) {
   b->p[b->n] = 0;
 }
 
+/* Insert one byte at `at` (clamped to the end), shifting the tail right. */
+void buf_insert(buf *b, size_t at, char c) {
+  if (at > b->n) at = b->n;
+  buf_reserve(b, 1);
+  memmove(b->p + at + 1, b->p + at, b->n - at);
+  b->p[at] = c;
+  b->n++;
+  b->p[b->n] = 0;
+}
+
 void buf_addf(buf *b, const char *fmt, ...) {
   char tmp[512];
   va_list ap, ap2;

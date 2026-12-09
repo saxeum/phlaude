@@ -49,8 +49,9 @@ void status_refresh(const FooterStats *fs);
    empty). Keeps escape junk out of the transcript and redraws cleanly. */
 void prompt_done(const char *text);
 
-/* Read one line on a terminal: type, backspace, ^U, ^D, Up/Down through
-   earlier queries. Returns the length, or -1 on EOF. */
+/* Read one line on a terminal: type, backspace, ^U, ^D, ^A/^E, the arrow
+   keys (Left/Right move the caret, Up/Down walk earlier queries), Home/End.
+   Returns the length, or -1 on EOF. */
 ptrdiff_t read_line_ui(char **out, size_t *cap, const FooterStats *fs);
 
 /* Strip escape sequences from a line read without the editor (piped stdin). */

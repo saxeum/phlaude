@@ -33,6 +33,8 @@ int caps_has_csr(void);  /* the terminal can set a scroll region */
 void cap_csr(buf *b, int top, int bot); /* change_scroll_region, 0-based */
 void cap_cup(buf *b, int row, int col); /* cursor_address, 0-based */
 void cap_cuu(buf *b, int n);            /* cursor_up n rows */
+void cap_cub(buf *b, int n);            /* cursor_left n cols */
+void cap_cuf(buf *b, int n);            /* cursor_right n cols */
 void cap_el(buf *b);                    /* clr_eol */
 void cap_ed(buf *b);                    /* clr_eos */
 void cap_sc(buf *b);                    /* save_cursor */

@@ -38,15 +38,26 @@ side panes, so native search, copy, `script` and piping all keep working.
 ## Interaction model
 
 The side panes carry reasoning and tool output only; they do not own the
-conversation pane's layout, so the footer stays pinned there.
+conversation pane's layout, so the footer and the prompt stay there and the
+keyboard is never handed away.
 
-The keyboard is handed back and forth by phase. **At the prompt** the terminal
-keeps it: the editor loop reads **whole cooked lines** (`panes_prompt()` is
-true, `tty_cbreak` yields), so the terminal's own line editing — and therefore
-Up/Down history — is what you get. That is the one thing the pane view gives
-up. **During a turn** chat takes the keyboard back (`panes_prompt()` is false,
-`tty_cbreak` and `key_poll` go live), so ESC still interrupts a running command
-and `^C` still cancels: a wedged tool is cancellable even in the pane view.
+**At the prompt** chat reads raw keys through its own editor (`read_line_ui`),
+the same one the non-pane prompt uses — so Up/Down walk the session history and
+a typed line is never echoed as junk, pane view or not. The editor keeps a
+caret: type inserts at it, backspace deletes to its left, and Left/Right /
+Home/End move it (^A/^E too), so editing is not append-only. **During a turn**
+the same raw mode is live (`key_poll`), so ESC still interrupts a running
+command and `^C` still cancels: a wedged tool is cancellable even in the pane
+view.
+
+Nothing about the pane view makes the prompt a special case any more. The
+earlier design read cooked lines at a pane prompt and claimed the terminal's
+own line editor supplied Up/Down; a bare cooked read has no history at all (no
+readline is in the path), so that gave the pane view a prompt with no history
+— and, because chat's own editor was append-only, no Left/Right either once the
+prompt moved onto it. `make test-pty` (`tests/pty_history.c`) drives the real
+binary on a pty and fails if Up/Down stop recalling or Left/Right stop moving
+the caret.
 
 A command that reads the terminal it inherited is `SIGTTIN`-stopped by the
 kernel (`state T`). `run_bash` polls with `WUNTRACED`, sees the stop, kills the

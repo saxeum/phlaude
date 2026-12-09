@@ -41,9 +41,16 @@ test-asan: tests/test.c
 	  $(filter-out chat.c chat.o,$(SRC)) $(LDLIBS)
 	ASAN_OPTIONS=detect_leaks=1 ./tests/test-asan
 
+# End-to-end: drive the real binary on a pty and prove Up/Down recall the
+# prompt history in the pane view. Needs forkpty (hence -lutil) and the chat
+# binary built; kept out of tests/test.c, which is unit-only by contract.
+test-pty: chat tests/pty_history.c
+	$(CC) -O1 -g -Wall -Wextra -o tests/pty_history tests/pty_history.c -lutil
+	./tests/pty_history
+
 clean:
-	rm -f chat chat-debug tests/test tests/test-asan *.o src/*.o *.d src/*.d tests/*.d
+	rm -f chat chat-debug tests/test tests/test-asan tests/pty_history *.o src/*.o *.d src/*.d tests/*.d
 
 -include $(OBJ:.o=.d)
 
-.PHONY: native debug test test-asan clean
+.PHONY: native debug test test-asan test-pty clean

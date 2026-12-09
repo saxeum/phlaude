@@ -39,14 +39,13 @@ int ansi_skip(int *state, unsigned char c);
 int tty_winch(void);
 
 void tty_restore(void);
-void tty_cbreak(void); /* no echo, no line buffering: ESC arrives alone (a turn
-                          takes the keyboard even under --panes) */
+void tty_cbreak(void); /* no echo, no line buffering: ESC arrives alone */
 void tty_cooked(void);
 int tty_raw(void);   /* in raw mode: the keyboard is ours to read */
 
 /* Consume one pending key, if any. ESC sets *esc. Returns 1 if consumed.
-   Active during a turn even under --panes, so ESC and ^C can still cancel a
-   running tool; the prompt itself is where the pane view yields the keyboard. */
+   During a turn the keyboard is a single control: ESC and ^C cancel a running
+   tool, so typeahead is dropped rather than leaked into the next prompt. */
 int key_poll(int timeout_ms, int *esc);
 
 #endif
