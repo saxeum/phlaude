@@ -28,60 +28,16 @@ Universal rules live in `~/.pi/agent/AGENTS.md`. This file is only what is true 
 
 ## Requirements ride mail
 
-A requirement is a message, not a file in this tree. File one with the `req`
-helper, which stamps a UUID `Message-ID`, the repo domain and the subject
-prefix for you:
+The convention — subject prefix, `<role>@<repo>.local` addresses, the UUID id,
+the `req` helper, the shape of a requirement, the `[REVIEW]`/`[BLOCKED]`
+emails, and what "done" means — is in `~/.pi/agent/AGENTS.md` under
+"Convention: mail". It is the same for every repo; do not restate it here.
 
-```
-req new "up and down arrows walk the prompt history"   # files it
-req reply <id>                                         # answers it
-```
+What is true only of this repo:
 
-It talks to the shared Mailpit store (SMTP `127.0.0.1:1025`, web UI
-`http://127.0.0.1:8025`) and derives this repo's name from the git toplevel.
-The addresses it uses are:
-
-- **`george@phlaude.local`** — the maintainer. Files requirements, replies,
-  applies patches, merges.
-- **`agent@phlaude.local`** — the contributor. Receives the requirement, sends
-  the patch back.
-
-The domain is the repo name (`@phlaude.local`) and the subject carries it too
-(`phlaude: requirement: ...`), so this repo's threads stay tellable apart from
-supertest's and every other repo's in one flat store. Mailpit is a catch-all:
-it accepts any domain, does not check that it resolves, and never rejects
-mail to `agent@phlaude.local`. The domain is a label, not routing — but the
-label is the whole point. See the mail convention in `~/.pi/agent/AGENTS.md`.
-
-### The shape of a requirement
-
-```
-phlaude: requirement: <what it makes true>
-
-Goal:
-  One paragraph: what changes for the user, in the user's terms.
-
-Context:           # optional
-  What exists today and why it is not enough.
-
-Acceptance:
-  A command or a session that proves it, runnable from this text.
-```
-
-`Acceptance` is the point; a requirement without it is a wish. The root
-message's `Message-ID` is the requirement's ID: a UUIDv4 in the local part
-(`<uuid>@phlaude.local`, from `uuidgen`), never a date or a slug. It is opaque,
-so the `Subject:` line names the requirement and the UUID is what is quoted —
-replies use it in `In-Reply-To`/`References`, and a merged commit closes the
-requirement with `Implements: <uuid>`. A requirement is **done** when such a
-commit exists — read it from `git log --grep='^Implements'`, never asserted
-anywhere. The agent never edits a merged requirement; it sends the patch that
-closes it.
-
-### The loop
-
-1. Maintainer mails the requirement from `george@phlaude.local` to
-   `agent@phlaude.local`.
-2. Contributor produces the patch (the working tree — see the handoff rules
-   above) and mails it back, subject `phlaude: [PATCH] ...`.
-3. Maintainer applies, tests, merges with `Implements:`, and pushes.
+- The addresses are `george@phlaude.local` (maintainer: files, replies,
+  applies, merges) and `agent@phlaude.local` (contributor: receives, sends the
+  patch). The mail lands in `~/Mail/boxes/phlaude`.
+- The subject prefix is `phlaude:` and the domain is `@phlaude.local`, from
+  the git toplevel — so this repo's threads stay tellable apart from
+  supertest's in the one shared store.
