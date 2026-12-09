@@ -5,10 +5,14 @@ Universal rules live in `~/.pi/agent/AGENTS.md`. This file is only what is true 
 - **The agent produces the patch; the human does the rest.** The exercise is a
   clean handoff: the agent's job ends when the diff is written and the checks it
   can run have run. It does **not** `git add`, `git commit`, `git push`, merge,
-  tag, or otherwise land the change on any branch. The human applies the patch,
-  tests it, merges it, and pushes. An agent that commits or pushes is doing the
-  human's half of the exercise and takes the human out of the loop this repo
-  exists to demonstrate.
+  tag, or otherwise land the change on any branch — and it opens no PR and pushes
+  no branch. The human applies the patch, tests it, and lands it. Landing is a
+  direct merge to `master` while the remote is the local bare repo; when phlaude
+  moves to GitHub and `master` is protected, landing becomes the human pushing the
+  reviewed branch and merging a PR, exactly as in supertest — the mail stays the
+  record either way. An agent that commits or pushes is doing the human's half of
+  the exercise and takes the human out of the loop this repo exists to
+  demonstrate.
 
 - **The deliverable is the working tree, not a commit.** Leave the change
   unstaged; hand over `git diff` (or `git format-patch` output the human asked
