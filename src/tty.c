@@ -12,7 +12,6 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "panes.h"
 #include "tty.h"
 
 static int g_cbreak;
@@ -119,9 +118,9 @@ void tty_cbreak(void) {
     sigaction(SIGWINCH, &sw, NULL);
   }
 
-  /* A turn takes the keyboard even under --panes. ESC and ^C have to reach
-     chat mid-tool or a wedged command can never be cancelled; only the prompt
-     between turns is left cooked (the pane view reads whole lines there). */
+  /* The keyboard is chat's for the whole session: the prompt editor and the
+     turn both read raw keys, so ESC and ^C reach chat and a wedged command is
+     cancellable. tty_cooked() hands the terminal back between reads. */
   if (g_cbreak || !isatty(0)) return;
   if (tcgetattr(0, &g_tio) < 0) return;
   struct termios t = g_tio;

@@ -14,6 +14,7 @@ typedef struct {
 void buf_add(buf *b, const char *s, size_t n);
 void buf_adds(buf *b, const char *s);
 void buf_addc(buf *b, char c);
+void buf_insert(buf *b, size_t at, char c); /* insert one byte at at */
 void buf_addf(buf *b, const char *fmt, ...);
 void buf_copy(buf *dst, const buf *src);
 void buf_free(buf *b);
