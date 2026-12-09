@@ -401,35 +401,72 @@ void sanitize_line(char *s) {
   s[w] = 0;
 }
 
-/* Wipe the prompt row and everything under it (the footer). extra_rows is how
-   far below the prompt the cursor already is: 1 after the tty echoed Enter,
-   0 while editing. */
-static void prompt_rewind(const char *text, int extra_rows) {
+/* The visible window of the single-line editor. The "> " prefix costs two
+   columns, so the text gets width-2. When the caret would run past the right
+   edge the window scrolls left to keep it in view, so the line never wraps
+   onto the row above -- in the pinned layout a wrap would scroll the
+   transcript and smear the prompt over it, and the caret column would run off
+   the edge. lo/hi are the byte range of text to draw; *caret is the caret's
+   column within that window (0-based). */
+static void prompt_window(const char *text, size_t len, size_t cur,
+                          size_t *lo, size_t *hi, size_t *caret) {
   int width = term_width();
-  size_t cols = 2 + (text ? disp_cols(text, strlen(text)) : 0);
-  int rows = width > 0 ? (int)(cols / (size_t)width) : 0;
+  size_t avail = width > 2 ? (size_t)width - 2 : 1;
+  size_t ccol = disp_cols(text, cur);            /* columns before the caret */
+  size_t off = ccol >= avail ? ccol - avail + 1 : 0;
+  size_t i = 0, col = 0;
+  while (i < len && col < off) {                 /* skip the scrolled-off head */
+    if (((unsigned char)text[i] & 0xC0) != 0x80) col++;
+    i++;
+  }
+  *lo = i;
+  size_t j = i, shown = 0;
+  while (j < len && shown < avail) {             /* a window of avail columns */
+    if (((unsigned char)text[j] & 0xC0) != 0x80) shown++;
+    j++;
+  }
+  *hi = j;
+  *caret = ccol - off;
+}
+
+/* Wipe the prompt row and the footer under it. The prompt is one row now (the
+   editor scrolls horizontally rather than wrapping), so there is no row
+   arithmetic: extra_rows is how far below the prompt the cursor already sits
+   (0 while editing). */
+static void prompt_rewind(int extra_rows) {
   buf b = {0};
   buf_addc(&b, '\r');
-  cap_cuu(&b, rows + extra_rows);
+  if (extra_rows) cap_cuu(&b, extra_rows);
   cap_ed(&b);
   fflush(stdout);
   (void)!write(1, b.p, b.n);
   buf_free(&b);
 }
 
-/* After Enter: the line becomes part of the transcript, drawn by us so escape
-   junk can never reach it. NULL means the line was empty: just clear. */
+/* After Enter: commit the line to the transcript, drawn by us so escape junk
+   can never reach it. NULL means the line was empty: just clear the row. */
 void prompt_done(const char *text) {
+  buf b = {0};
   if (g_pinned) {
-    /* the line (and its newline) was echoed into the scroll region already;
-       just drop the prompt colour and refresh the bar */
-    fputs(C_RST, stdout);
+    /* the prompt row is the scroll region's bottom: rewrite the full line and
+       end with a newline so it scrolls into the transcript intact (the editor
+       itself only showed a window of it) */
+    buf_addc(&b, '\r');
+    cap_el(&b);
+    if (text) {
+      buf_adds(&b, C_USER);
+      buf_adds(&b, "> ");
+      buf_adds(&b, C_RST);
+      buf_adds(&b, text);
+      buf_addc(&b, '\n');
+    }
     fflush(stdout);
+    (void)!write(1, b.p, b.n);
+    buf_free(&b);
     return;
   }
-  prompt_rewind(text, 1);
+  prompt_rewind(0);
   if (!text) return;
-  buf b = {0};
   buf_adds(&b, C_USER);
   buf_adds(&b, "> ");
   buf_adds(&b, C_RST);
@@ -440,12 +477,15 @@ void prompt_done(const char *text) {
   buf_free(&b);
 }
 
-/* While editing: wipe, redraw the line, and park the caret at cur_bytes so a
-   Left/Right move shows where the next insert lands. cur_bytes is a byte
-   offset into text; the column is 2 (the "> " prompt) plus its display
-   width. */
+/* While editing: wipe, redraw the visible window of the line, and park the
+   caret so a Left/Right move shows where the next insert lands. cur_bytes is a
+   byte offset into text; the column is 2 (the "> " prompt) plus the caret's
+   place within the window. */
 static void prompt_redraw(const char *text, size_t len, size_t cur_bytes,
                           const FooterStats *fs) {
+  size_t lo, hi, caret;
+  prompt_window(text, len, cur_bytes, &lo, &hi, &caret);
+  size_t shown = disp_cols(text + lo, hi - lo);
   buf b = {0};
   if (g_pinned) {
     buf_addc(&b, '\r');
@@ -453,15 +493,15 @@ static void prompt_redraw(const char *text, size_t len, size_t cur_bytes,
     buf_adds(&b, C_USER);
     buf_adds(&b, "> ");
     buf_adds(&b, C_RST);
-    if (len) buf_add(&b, text, len);
-    cap_cup(&b, st_tx_bottom() - 1, (int)(2 + disp_cols(text, cur_bytes)));
+    if (hi > lo) buf_add(&b, text + lo, hi - lo);
+    cap_cup(&b, st_tx_bottom() - 1, (int)(2 + caret));
   } else {
-    /* inline layout: the cursor is left at the end of the written line, so
+    /* inline layout: the cursor is left at the end of the written window, so
        step back to the caret by the columns after it */
-    prompt_rewind(text, 0);
+    prompt_rewind(0);
     draw_prompt(fs);
-    if (len) (void)!write(1, text, len);
-    cap_cub(&b, (int)(disp_cols(text, len) - disp_cols(text, cur_bytes)));
+    if (hi > lo) (void)!write(1, text + lo, hi - lo);
+    cap_cub(&b, (int)(shown - caret));
   }
   fflush(stdout);
   (void)!write(1, b.p, b.n);
@@ -495,9 +535,7 @@ ptrdiff_t read_line_ui(char **out, size_t *cap, const FooterStats *fs) {
     }
 
     if (c == '\n' || c == '\r') {
-      fputc('\n', stdout); /* prompt_done() expects the echoed newline */
-      fflush(stdout);
-      break;
+      break; /* prompt_done() draws the committed line and its newline */
     }
     if (c == 0x04) { /* ^D */
       if (!b.n) {

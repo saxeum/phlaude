@@ -127,9 +127,16 @@ model.
   live echo.
 - **Bar/prompt layout**: `disp_cols` counts every non-continuation byte as one
   column, so CJK/emoji (2 columns) overflow `ws_col` and wrap, which breaks the
-  `\033[1A` assumption in `draw_prompt` and leaves the bar stranded. Long
-  multi-line input does the same. Either use `wcwidth`, or draw the bar *above*
-  the prompt (simpler and robust).
+  `\033[1A` assumption in `draw_prompt` and leaves the bar stranded. Either use
+  `wcwidth`, or draw the bar *above* the prompt (simpler and robust).
+  **Fixed (long input).** The editor no longer wraps at all: `prompt_window()`
+  in `src/ui.c` keeps a single-row horizontal window on the caret, so a line
+  wider than the terminal scrolls left instead of wrapping and smearing the
+  `> ` prompt over the pinned transcript (the old wrap also drove the caret
+  column off the edge). `prompt_done()` now redraws the full line and a newline
+  on commit, so the transcript keeps the whole text. `tests/pty_history.c`
+  drives a 100-char line on a 40-column pty and fails if any caret CUP leaves
+  the width; it fails on the pre-fix binary. The CJK `wcwidth` gap remains.
 - `while (waitpid(-1, NULL, WNOHANG) > 0)` before each fork reaps finished
   async jobs and discards their status, so a background command that died is
   never reported anywhere.

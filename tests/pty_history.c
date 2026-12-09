@@ -94,6 +94,71 @@ static int write_stub(const char *dir) {
   return chmod(path, 0755);
 }
 
+/* Type a line wider than the terminal and scan the output for the caret's
+   CUP. The editor scrolls a long line horizontally so it stays on one row;
+   the caret column must therefore stay within the width. Before the fix the
+   line wrapped, which scrolled the pinned scroll region (smearing the "> "
+   prompt over the transcript) and drove the caret column off the edge. The
+   pty is opened 40 columns wide, so a CUP column > 40 is the failure. */
+static int long_line_in_bounds(const char *stubdir) {
+  struct winsize ws = {0};
+  ws.ws_row = 24;
+  ws.ws_col = 40;
+  int master;
+  pid_t p = forkpty(&master, NULL, NULL, &ws);
+  if (p < 0) {
+    perror("forkpty");
+    return 0;
+  }
+  if (p == 0) {
+    char path[1024];
+    snprintf(path, sizeof path, "PATH=%s:%s", stubdir, getenv("PATH"));
+    putenv(path);
+    putenv("HERDR_ENV=1");
+    putenv("TERM=xterm");
+    putenv("OPENROUTER_API_KEY=sk-test-not-used");
+    execl(BIN, BIN, "--panes", (char *)NULL);
+    _exit(127);
+  }
+  static char buf[65536];
+  buf[0] = 0;
+  settle(master, buf, sizeof buf, 0.5, 8.0);   /* boot */
+  buf[0] = 0;                                  /* watch only the typing */
+  for (int i = 0; i < 100; i++) {              /* far wider than 40 cols */
+    char c = (char)('a' + i % 26);
+    (void)!write(master, &c, 1);
+  }
+  pump(master, 0.8, buf, sizeof buf);
+
+  int ok = 1;
+  for (char *q = buf; (q = strstr(q, "\033[")) != NULL; ) {
+    q += 2;
+    char *end;
+    long row = strtol(q, &end, 10);
+    (void)row;
+    if (*end == ';') {
+      long col = strtol(end + 1, &end, 10);
+      /* 0-based: the last valid column is width-1, so == width is off-edge */
+      if (*end == 'H' && col >= ws.ws_col) ok = 0;
+    }
+  }
+
+  buf[0] = 0;
+  (void)!write(master, "\025", 1);             /* ^U: clear the line */
+  usleep(100000);
+  (void)!write(master, "exit\n", 5);
+  settle(master, buf, sizeof buf, 0.4, 5.0);
+  int status = 0;
+  for (int i = 0; i < 50 && waitpid(p, &status, WNOHANG) == 0; i++)
+    usleep(100000);
+  if (!WIFEXITED(status)) {
+    kill(p, SIGTERM);
+    waitpid(p, NULL, 0);
+  }
+  close(master);
+  return ok;
+}
+
 /* One pty case: optionally seed /context then /reset (the history tests need
    it; the editing tests do not), then send `keys`, and return 1 if `want`
    shows up in the stream after the keys. */
@@ -194,6 +259,12 @@ int main(void) {
      end, so "Y" lands last -> "XZY". */
   if (!navigates("XZ" ARROW_LEFT ARROW_RIGHT "Y", "XZY", stubdir, 0)) {
     fprintf(stderr, "FAIL Right should move the caret forward\n");
+    fails++;
+  }
+
+  /* A prompt wider than the terminal must not wrap the prompt row. */
+  if (!long_line_in_bounds(stubdir)) {
+    fprintf(stderr, "FAIL a long prompt must keep the caret within the width\n");
     fails++;
   }
 
