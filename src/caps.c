@@ -101,3 +101,7 @@ void cap_sc(buf *b) { emit_or(b, "sc", "\0337"); }
 void cap_rc(buf *b) { emit_or(b, "rc", "\0338"); }
 void cap_smam(buf *b) { emit_or(b, "smam", "\033[?7h"); }
 void cap_rmam(buf *b) { emit_or(b, "rmam", "\033[?7l"); }
+/* Bracketed paste has no VT100 fallback: enabling a mode the terminal does
+   not know would not produce the markers anyway, so absence means "off". */
+void cap_be(buf *b) { emit(b, "BE"); }
+void cap_bd(buf *b) { emit(b, "BD"); }
