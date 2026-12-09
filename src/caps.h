@@ -41,5 +41,7 @@ void cap_sc(buf *b);                    /* save_cursor */
 void cap_rc(buf *b);                    /* restore_cursor */
 void cap_smam(buf *b);                  /* autowrap on */
 void cap_rmam(buf *b);                  /* autowrap off */
+void cap_be(buf *b);                    /* begin bracketed paste */
+void cap_bd(buf *b);                    /* end bracketed paste */
 
 #endif

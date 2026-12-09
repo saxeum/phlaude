@@ -33,6 +33,8 @@
 #define HOME "\033[H"
 #define END "\033[F"
 #define BACKSPACE "\177"
+#define BP_BEGIN "\033[200~"
+#define BP_END "\033[201~"
 
 static int fails;
 
@@ -94,13 +96,12 @@ static int write_stub(const char *dir) {
   return chmod(path, 0755);
 }
 
-/* Type a line wider than the terminal and scan the output for the caret's
-   CUP. The editor scrolls a long line horizontally so it stays on one row;
-   the caret column must therefore stay within the width. Before the fix the
-   line wrapped, which scrolled the pinned scroll region (smearing the "> "
-   prompt over the transcript) and drove the caret column off the edge. The
-   pty is opened 40 columns wide, so a CUP column > 40 is the failure. */
-static int long_line_in_bounds(const char *stubdir) {
+/* Type a line wider than the terminal and check that the prompt wrapped
+   over multiple rows, all fully within the width. The pty is 40 columns and
+   the line 100 characters, so at least three rows are needed. Before the wrap
+   fix the line scrolled horizontally on a single row; today the block spans
+   several rows (each addressed by a CUP). */
+static int long_line_wraps(const char *stubdir) {
   struct winsize ws = {0};
   ws.ws_row = 24;
   ws.ws_col = 40;
@@ -130,21 +131,80 @@ static int long_line_in_bounds(const char *stubdir) {
   }
   pump(master, 0.8, buf, sizeof buf);
 
-  int ok = 1;
+  /* Every CUP must stay in bounds, and the block must use more than one row
+     (the editor addresses the wrapped rows it draws). */
+  int in_bounds = 1, min_row = 0, max_row = 0, seen = 0;
   for (char *q = buf; (q = strstr(q, "\033[")) != NULL; ) {
     q += 2;
     char *end;
     long row = strtol(q, &end, 10);
-    (void)row;
-    if (*end == ';') {
-      long col = strtol(end + 1, &end, 10);
-      /* 0-based: the last valid column is width-1, so == width is off-edge */
-      if (*end == 'H' && col >= ws.ws_col) ok = 0;
-    }
+    if (*end != ';') continue;
+    long col = strtol(end + 1, &end, 10);
+    if (*end != 'H') continue;
+    if (col < 1 || col > ws.ws_col) in_bounds = 0; /* 1-based CUP */
+    /* the footer owns the last three rows; only the block rows count here */
+    if (row > ws.ws_row - 3) continue;
+    if (!seen) { min_row = max_row = row; seen = 1; }
+    else { if (row < min_row) min_row = row; if (row > max_row) max_row = row; }
   }
 
   buf[0] = 0;
   (void)!write(master, "\025", 1);             /* ^U: clear the line */
+  usleep(100000);
+  (void)!write(master, "exit\n", 5);
+  settle(master, buf, sizeof buf, 0.4, 5.0);
+  int status = 0;
+  for (int i = 0; i < 50 && waitpid(p, &status, WNOHANG) == 0; i++)
+    usleep(100000);
+  if (!WIFEXITED(status)) {
+    kill(p, SIGTERM);
+    waitpid(p, NULL, 0);
+  }
+  close(master);
+  return in_bounds && seen && (max_row - min_row) >= 2; /* spanned >= 3 rows */
+}
+
+/* Paste a multi-line block (wrapped in the bracketed-paste markers the editor
+   turns on) and check the whole block lands in the prompt and nothing is
+   submitted until Enter. Before the fix the first raw '\n' ended the line and
+   started a turn, so only "alpha" survived and "beta"/"gamma" became
+   typeahead. Returns 1 if all three lines show in the block. */
+static int paste_block(const char *stubdir) {
+  struct winsize ws = {0};
+  ws.ws_row = 24;
+  ws.ws_col = 40;
+  int master;
+  pid_t p = forkpty(&master, NULL, NULL, &ws);
+  if (p < 0) {
+    perror("forkpty");
+    return 0;
+  }
+  if (p == 0) {
+    char path[1024];
+    snprintf(path, sizeof path, "PATH=%s:%s", stubdir, getenv("PATH"));
+    putenv(path);
+    putenv("HERDR_ENV=1");
+    putenv("TERM=xterm");
+    putenv("OPENROUTER_API_KEY=sk-test-not-used");
+    execl(BIN, BIN, "--panes", (char *)NULL);
+    _exit(127);
+  }
+  static char buf[65536];
+  buf[0] = 0;
+  settle(master, buf, sizeof buf, 0.5, 8.0);   /* boot */
+  buf[0] = 0;                                  /* watch only the paste */
+  (void)!write(master, BP_BEGIN "alpha\nbeta\ngamma\n" BP_END,
+               strlen(BP_BEGIN "alpha\nbeta\ngamma\n" BP_END));
+  pump(master, 0.8, buf, sizeof buf);
+  /* all three lines rendered inside the one block: beta/gamma could only be
+     there if the paste was kept together rather than submitted at alpha's
+     newline. A committed turn would show "beta" as a fresh "> beta" line
+     (the pre-fix behaviour); the block rows use a "  " continuation prefix. */
+  int ok = strstr(buf, "alpha") && strstr(buf, "beta") && strstr(buf, "gamma")
+           && !strstr(buf, "> \033[0mbeta");
+
+  buf[0] = 0;
+  (void)!write(master, "\025", 1);             /* ^U: clear the block */
   usleep(100000);
   (void)!write(master, "exit\n", 5);
   settle(master, buf, sizeof buf, 0.4, 5.0);
@@ -262,9 +322,14 @@ int main(void) {
     fails++;
   }
 
-  /* A prompt wider than the terminal must not wrap the prompt row. */
-  if (!long_line_in_bounds(stubdir)) {
-    fprintf(stderr, "FAIL a long prompt must keep the caret within the width\n");
+  /* A prompt wider than the terminal must wrap to more rows, all in bounds. */
+  if (!long_line_wraps(stubdir)) {
+    fprintf(stderr, "FAIL a long prompt must wrap within the width\n");
+    fails++;
+  }
+  /* A pasted multi-line block must land whole, with no early submit. */
+  if (!paste_block(stubdir)) {
+    fprintf(stderr, "FAIL a pasted block must not submit at the first newline\n");
     fails++;
   }
 
