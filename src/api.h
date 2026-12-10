@@ -7,7 +7,11 @@
 
 #define MAX_TOOL_CALLS 16
 
-/* What the client talks to. MODEL_ID is the OpenRouter model id. */
+/* What the client talks to. MODEL_ID is the default OpenRouter model id;
+   override it per-run with $CHAT_MODEL. MODEL_NAME is the default short label
+   the footer and --help show; $CHAT_MODEL_NAME overrides that. MODEL_ID and
+   MODEL_NAME are only the defaults -- always read the resolved values through
+   model_id()/model_name() so an override takes effect. */
 #define MODEL_ID "deepseek/deepseek-v4.1-flash"
 #define MODEL_NAME "deepseek-v4.1-flash"
 #define DEFAULT_BASE "https://openrouter.ai/api/v1"
@@ -76,6 +80,19 @@ void sse_feed(Stream *st, const char *ptr, size_t n);
 
 /* Point the client at base with key; quiet hides the reasoning stream. */
 int api_init(const char *base, const char *key, int quiet);
+
+/* The model to talk to: $CHAT_MODEL if set and non-empty, else MODEL_ID.
+   Resolved once from the environment. */
+const char *model_id(void);
+
+/* The short label the footer shows: $CHAT_MODEL_NAME if set and non-empty;
+   else the $CHAT_MODEL id if that was overridden, so the label is never stale;
+   else MODEL_NAME. Resolved once from the environment. */
+const char *model_name(void);
+
+/* Pick a model string: envval if non-empty, else def. Pure, so the override
+   rule is unit-tested without touching the environment. */
+const char *model_pick(const char *envval, const char *def);
 
 /* Append an OpenRouter "provider" object pinning the upstream list (csv),
    or nothing when csv is empty. Testable without a socket. */
