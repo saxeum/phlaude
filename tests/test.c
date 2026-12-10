@@ -8,6 +8,7 @@
  */
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <locale.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -203,9 +204,14 @@ static void test_sse_tool_calls(void) {
 
 static void test_columns(void) {
   CHECK(disp_cols("\xc2\xb7", 2) == 1);          /* U+00B7: 2 bytes, 1 column */
-  CHECK(take_cols("ab\xc2\xb7" "cd", 7, 3) == 4);
   CHECK(disp_cols("abc", 3) == 3);
-  CHECK(take_cols("abc", 3, 99) == 3);
+  /* main() set a UTF-8 locale, so wide glyphs count two */
+  CHECK(disp_cols("\xe4\xb8\xad\xe6\x96\x87", 6) == 4); /* 中文 */
+  CHECK(disp_cols("\xf0\x9f\x98\x80", 4) == 2);         /* U+1F600 */
+  CHECK(disp_cols("e\xcc\x81", 3) == 1);  /* e + combining acute: no column */
+  int w;
+  CHECK(glyph_len("\xe4\xb8\xad" "a", 4, &w) == 3 && w == 2); /* whole glyph */
+  CHECK(glyph_len("\xff" "a", 2, &w) == 1 && w == 1); /* a stray byte: 1 */
 }
 
 static void test_ansi(void) {
@@ -738,6 +744,7 @@ static void test_git_render(void) {
 }
 
 int main(void) {
+  setlocale(LC_CTYPE, "C.UTF-8"); /* as chat's main() does; utf8_locale caches */
   test_buf();
   test_env_file();
   test_json_read();

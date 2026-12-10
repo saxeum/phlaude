@@ -27,8 +27,8 @@ void ewf(const char *color, const char *fmt, ...);
 int term_width(void);   /* columns; 80/100 only as a pipe fallback */
 int term_rows(void);    /* rows; 24 only as a pipe fallback */
 int utf8_locale(void);  /* can we emit box-drawing and ellipses? */
+size_t glyph_len(const char *s, size_t n, int *cols); /* bytes; *cols wide */
 size_t disp_cols(const char *s, size_t n); /* screen columns in s[0..n) */
-size_t take_cols(const char *s, size_t n, size_t maxcols); /* byte offset */
 
 /* One state machine for terminal escape sequences, shared by the live output
    filter and the prompt sanitiser. Returns nonzero if c was consumed. */

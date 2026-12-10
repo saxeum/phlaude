@@ -11,6 +11,7 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
 
 #include "tty.h"
 
@@ -50,26 +51,35 @@ int utf8_locale(void) {
   return cached;
 }
 
-/* Screen columns in s[0..n): every byte that is not a UTF-8 continuation. */
-size_t disp_cols(const char *s, size_t n) {
-  size_t cols = 0;
-  for (size_t i = 0; i < n; i++)
-    if (((unsigned char)s[i] & 0xC0) != 0x80) cols++;
-  return cols;
+/* The glyph at s[0..n) (n >= 1): its byte length -- a lead byte and the
+   continuation bytes after it -- and, in *cols, the screen columns it takes.
+   Under a UTF-8 locale that is wcwidth: 2 for CJK and emoji, 0 for a
+   combining mark, and 1 for anything it cannot place, so a stray byte still
+   advances. Outside UTF-8 wcwidth knows no non-ASCII, so every glyph is 1. */
+size_t glyph_len(const char *s, size_t n, int *cols) {
+  size_t len = 1;
+  while (len < n && ((unsigned char)s[len] & 0xC0) == 0x80) len++;
+  *cols = 1;
+  if (len > 1 && utf8_locale()) {
+    wchar_t wc;
+    mbstate_t st = {0};
+    if (mbrtowc(&wc, s, len, &st) == len) {
+      int w = wcwidth(wc);
+      if (w >= 0) *cols = w;
+    }
+  }
+  return len;
 }
 
-/* Bytes of s covering at most maxcols screen columns (UTF-8 continuation
-   bytes are never counted). Returns a byte offset, not a column count. */
-size_t take_cols(const char *s, size_t n, size_t maxcols) {
-  size_t cols = 0, i = 0;
-  while (i < n) {
-    if (((unsigned char)s[i] & 0xC0) != 0x80) {
-      if (cols == maxcols) break;
-      cols++;
-    }
-    i++;
+/* Screen columns in s[0..n). */
+size_t disp_cols(const char *s, size_t n) {
+  size_t cols = 0;
+  for (size_t i = 0; i < n;) {
+    int w;
+    i += glyph_len(s + i, n - i, &w);
+    cols += (size_t)w;
   }
-  return i;
+  return cols;
 }
 
 volatile sig_atomic_t g_cancel;

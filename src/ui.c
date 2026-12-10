@@ -47,25 +47,22 @@ static int st_foot_top(void) { return st_tx_bottom() + 1; }
    sequences are copied verbatim and cost no columns, so colour survives. */
 static void clip_line(buf *dst, const char *s, size_t n, int width) {
   int state = 0, cols = 0;
-  for (size_t i = 0; i < n; i++) {
+  for (size_t i = 0; i < n;) {
     unsigned char c = (unsigned char)s[i];
     if (ansi_skip(&state, c)) {
       buf_addc(dst, (char)c); /* a control byte: emit as-is, costs nothing */
+      i++;
       continue;
     }
-    /* a UTF-8 continuation byte is part of the character already counted:
-       emit it without charging a column, so a multibyte glyph is never cut
-       in half (disp_cols uses the same lead-byte rule). */
-    if ((c & 0xC0) == 0x80) {
-      buf_addc(dst, (char)c);
-      continue;
-    }
-    if (cols >= width) {
+    int w; /* a whole glyph at a time, so one is never cut in half */
+    size_t g = glyph_len(s + i, n - i, &w);
+    if (cols + w > width) {
       buf_adds(dst, "\033[0m"); /* close any colour we cut mid-way */
       return;
     }
-    buf_addc(dst, (char)c);
-    cols++;
+    buf_add(dst, s + i, g);
+    cols += w;
+    i += g;
   }
 }
 
@@ -222,7 +219,12 @@ static void cwd_str(buf *b, size_t maxcols) {
 
   size_t cols = disp_cols(p.p, p.n);
   if (cols > maxcols && maxcols) {
-    size_t skip = take_cols(p.p, p.n, cols - (maxcols - 1));
+    size_t skip = 0; /* drop head glyphs until the tail fits after the mark */
+    while (cols > maxcols - 1 && skip < p.n) {
+      int w;
+      skip += glyph_len(p.p + skip, p.n - skip, &w);
+      cols -= (size_t)w;
+    }
     buf_adds(b, utf8_locale() ? "\xe2\x80\xa6" : "~");
     buf_add(b, p.p + skip, p.n - skip);
   } else {
@@ -429,13 +431,14 @@ static int prompt_layout(const char *text, size_t len, size_t cur, int avail,
   size_t i = 0;
   while (i < len) {
     if (i == cur) { *cr = r; *cc = col; }
-    unsigned char c = (unsigned char)text[i];
-    if (c == '\n') {
+    if (text[i] == '\n') {
       r++, col = 0, i++;
-    } else if ((c & 0xC0) != 0x80) {
-      if (col >= avail) { r++, col = 0; }
-      else { col++; i++; continue; }
-    } else { i++; continue; }     /* a continuation byte: no column of its own */
+    } else {
+      int w; /* a wide glyph that does not fit starts the next row whole */
+      size_t g = glyph_len(text + i, len - i, &w);
+      if (col + w <= avail || col == 0) { col += w; i += g; continue; }
+      r++, col = 0;
+    }
     if ((size_t)r >= cap) {       /* a new row: record where it begins */
       cap *= 2;
       starts = realloc(starts, cap * sizeof *starts);
@@ -509,6 +512,10 @@ static void prompt_redraw(const char *text, size_t len, size_t cur_bytes,
   int rows = prompt_layout(text, len, cur_bytes, avail, &cr, &cc, &starts);
 
   buf b = {0};
+  /* Autowrap off while painting: should the terminal measure a glyph wider
+     than wcwidth did (its Unicode tables are its own), the row clips at the
+     edge instead of wrapping and scrolling the region under the block. */
+  cap_rmam(&b);
   if (g_pinned) {
     int region = st_tx_bottom();          /* rows available in the region */
     int view = rows < region ? rows : region; /* rows we can show */
@@ -555,6 +562,7 @@ static void prompt_redraw(const char *text, size_t len, size_t cur_bytes,
     if (2 + cc) cap_cuf(&b, 2 + cc);
     g_pcaret_row = cr;
   }
+  cap_smam(&b);
   free(starts);
   fflush(stdout);
   (void)!write(1, b.p, b.n);
