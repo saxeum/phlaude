@@ -50,6 +50,66 @@ ESC interrupts a turn and returns to the prompt; Up/Down walk earlier queries.
 Each turn ends with a footer reporting tokens, cache hit rate, cost, context and
 speed.
 
+## Why it's fast
+
+Speed here is mostly about *not doing work*, not about doing it in C.
+
+- **The prompt is append-only, so the cache always hits.** Every turn re-sends
+  the whole message array, but chat never rewrites a message it has already
+  sent — history only grows at the end (see [context control](#how-context-control-works)).
+  A byte-identical prefix is exactly what a prompt cache keys on, so the provider
+  re-uses the computation instead of re-reading the conversation.
+- **The upstream provider is pinned.** OpenRouter serves DeepSeek from 30+
+  backends, and prompt caching is *per backend* — auto-routing sends two
+  identical requests to two machines, so both miss. chat sends a
+  `provider.order` (default `Together,BaseTen,CoreWeave,DeepInfra`,
+  overridable with `$CHAT_PROVIDERS`) and the same backend handles the prefix
+  every time. Measured hit rate climbs 36 → 62 → 73 → 79 → 82% over five turns
+  instead of stalling near 0. `allow_fallbacks` stays on, so a down provider
+  fails over (paying one cold cache) rather than erroring.
+- **Tool results are bounded, not dumped.** A single message keeps 16 KB
+  (`MAX_RESULT`, head + tail) and the full output goes to a log file you can
+  `tail`. One `find /` cannot inflate the prefix and slow every later turn.
+- **Connection reuse and HTTP/2.** One long-lived `curl` handle with
+  `TCP_KEEPALIVE`, `HTTP/2`, and `TCP_FASTOPEN` — no new handshake per request.
+- **No tokenizer in the loop.** Token counts come from the provider's own
+  `usage` block, so eviction is decided on the real billed `prompt_tokens`
+  without shipping a model tokenizer.
+- **The footer tells the truth every turn** — `tok/s`, first-token lag (`ttft`),
+  `CH%`, and dollars are all read from the response, via `src/api.c` and
+  written to `~/.chat/sessions/*.jsonl` (`$CHAT_TRACE_DIR`) so a session can be
+  replayed.
+
+## How context control works
+
+The context window is a **token budget with a hysteresis band**, and eviction
+never edits a message — it drops **whole turns from the oldest end**.
+
+- **Budget, in tokens.** `CTX_BUDGET_TOKENS` defaults to 128k
+  (the model window minus room for the reply). Override with
+  `$CHAT_CTX_TOKENS`. After each response, chat reads the real
+  `prompt_tokens` the provider billed and trims if it is over.
+- **Watermark, so it doesn't thrash.** Trimming to exactly the ceiling would
+  re-enter eviction on the very next turn. Instead it evicts down to a
+  low-water mark (`$CHAT_CTX_WATERMARK`, a percent of the budget, default
+  **70%**), so one eviction buys many turns of headroom.
+- **Whole turns only.** A *turn* is a user message plus everything up to the
+  next user message (assistant replies, their `tool_calls`, and the matching
+  `tool` results). Eviction drops the oldest turn **whole** — never a partial
+  one — so a `tool_call_id` never loses its `tool_calls` counterpart and the
+  request stays valid.
+- **The system prompt is pinned** (`g_msgs[0]` is never dropped or edited): it
+  is the stable prefix the cache needs to hit at all. The newest `CTX_MIN_KEEP`
+  turns (**2**) always survive, so the model can still see what it just did.
+- **The invariant is append-only.** Because what stays is a byte-identical
+  suffix of the previous request, the cache matches everything up to the first
+  dropped turn — dropping the tail is the only thing that invalidates it.
+
+Type `/context` any time to see the budget bar, the last request's true cache
+hit and cost, and a what-if for compacting now. `/reset` clears history.
+`CONTEXT.md` has the full design and the measurements.
+
+
 ## The Herdr pane view (`--panes`)
 
 A long `find /` or a slow build scrolls the conversation away, and a streaming
