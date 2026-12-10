@@ -96,12 +96,14 @@ static int write_stub(const char *dir) {
   return chmod(path, 0755);
 }
 
-/* Type a line wider than the terminal and check that the prompt wrapped
-   over multiple rows, all fully within the width. The pty is 40 columns and
-   the line 100 characters, so at least three rows are needed. Before the wrap
-   fix the line scrolled horizontally on a single row; today the block spans
-   several rows (each addressed by a CUP). */
-static int long_line_wraps(const char *stubdir) {
+/* Type `n` copies of `glyph` -- wider than the terminal -- and check that the
+   prompt wrapped over more than `span` rows, all fully within the width. The
+   pty is 40 columns. Before the wrap fix the line scrolled horizontally on a
+   single row; today the block spans several rows (each addressed by a CUP).
+   `caret` > 0 is the 1-based column the caret must be parked at last: for a
+   wide glyph that is what proves each one was counted as two columns. */
+static int long_line_wraps(const char *stubdir, const char *glyph, int n,
+                           int span, long caret) {
   struct winsize ws = {0};
   ws.ws_row = 24;
   ws.ws_col = 40;
@@ -117,6 +119,7 @@ static int long_line_wraps(const char *stubdir) {
     putenv(path);
     putenv("HERDR_ENV=1");
     putenv("TERM=xterm");
+    putenv("LC_ALL=C.UTF-8"); /* wcwidth knows wide glyphs only under UTF-8 */
     putenv("OPENROUTER_API_KEY=sk-test-not-used");
     execl(BIN, BIN, "--panes", (char *)NULL);
     _exit(127);
@@ -125,15 +128,15 @@ static int long_line_wraps(const char *stubdir) {
   buf[0] = 0;
   settle(master, buf, sizeof buf, 0.5, 8.0);   /* boot */
   buf[0] = 0;                                  /* watch only the typing */
-  for (int i = 0; i < 100; i++) {              /* far wider than 40 cols */
-    char c = (char)('a' + i % 26);
-    (void)!write(master, &c, 1);
-  }
+  for (int i = 0; i < n; i++)                  /* far wider than 40 cols */
+    (void)!write(master, glyph, strlen(glyph));
   pump(master, 0.8, buf, sizeof buf);
 
   /* Every CUP must stay in bounds, and the block must use more than one row
-     (the editor addresses the wrapped rows it draws). */
+     (the editor addresses the wrapped rows it draws). The last CUP is where
+     the final redraw parked the caret. */
   int in_bounds = 1, min_row = 0, max_row = 0, seen = 0;
+  long last_col = 0;
   for (char *q = buf; (q = strstr(q, "\033[")) != NULL; ) {
     q += 2;
     char *end;
@@ -142,6 +145,7 @@ static int long_line_wraps(const char *stubdir) {
     long col = strtol(end + 1, &end, 10);
     if (*end != 'H') continue;
     if (col < 1 || col > ws.ws_col) in_bounds = 0; /* 1-based CUP */
+    last_col = col;
     /* the footer owns the last three rows; only the block rows count here */
     if (row > ws.ws_row - 3) continue;
     if (!seen) { min_row = max_row = row; seen = 1; }
@@ -161,7 +165,8 @@ static int long_line_wraps(const char *stubdir) {
     waitpid(p, NULL, 0);
   }
   close(master);
-  return in_bounds && seen && (max_row - min_row) >= 2; /* spanned >= 3 rows */
+  return in_bounds && seen && (max_row - min_row) >= span &&
+         (caret <= 0 || last_col == caret);
 }
 
 /* Paste a multi-line block (wrapped in the bracketed-paste markers the editor
@@ -323,8 +328,16 @@ int main(void) {
   }
 
   /* A prompt wider than the terminal must wrap to more rows, all in bounds. */
-  if (!long_line_wraps(stubdir)) {
+  /* 100 ASCII columns over 37-column rows: at least three rows. */
+  if (!long_line_wraps(stubdir, "a", 100, 2, 0)) {
     fprintf(stderr, "FAIL a long prompt must wrap within the width\n");
+    fails++;
+  }
+  /* 30 x U+4E2D, two columns each: 18 fill a 37-column row (36), so 12 go
+     to the second and the caret parks at 1-based column 2 + 24 + 1 = 27.
+     Counting one column per glyph put all 30 on one 62-column row. */
+  if (!long_line_wraps(stubdir, "\xe4\xb8\xad", 30, 1, 27)) {
+    fprintf(stderr, "FAIL a wide-glyph prompt must wrap at two columns each\n");
     fails++;
   }
   /* A pasted multi-line block must land whole, with no early submit. */
