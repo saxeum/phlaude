@@ -71,10 +71,12 @@ size_t glyph_len(const char *s, size_t n, int *cols) {
   return len;
 }
 
-/* Screen columns in s[0..n). */
+/* Screen columns in s[0..n); escape sequences (colour) cost none. */
 size_t disp_cols(const char *s, size_t n) {
   size_t cols = 0;
+  int state = 0;
   for (size_t i = 0; i < n;) {
+    if (ansi_skip(&state, (unsigned char)s[i])) { i++; continue; }
     int w;
     i += glyph_len(s + i, n - i, &w);
     cols += (size_t)w;
