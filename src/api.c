@@ -11,6 +11,7 @@
 #include "panes.h"
 #include "json.h"
 #include "tty.h"
+#include "ui.h"
 
 static CURL *g_curl;
 static CURLM *g_multi;
@@ -460,6 +461,7 @@ int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
       nfd = 1;
     }
     int numfds = 0;
+    status_tick(); /* animate the footer's busy light while waiting */
     mc = curl_multi_poll(g_multi, &wfd, nfd, 100, &numfds);
     if (mc != CURLM_OK) {
       ewf(C_ERR, "[curl] %s\n", curl_multi_strerror(mc));

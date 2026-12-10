@@ -56,7 +56,8 @@ upstreams that serve it (or to empty for OpenRouter's auto-routing).
 
 ESC interrupts a turn and returns to the prompt; Up/Down walk earlier queries.
 Each turn ends with a footer reporting tokens, cache hit rate, cost, context and
-speed.
+speed. A spinner leads the footer's folder line and lights while a turn is
+working — streaming or running a tool — resting on a dim dot when idle.
 
 ## Why it's fast
 

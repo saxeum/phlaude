@@ -45,6 +45,12 @@ int status_pinned(void);
 void status_git_refresh(void);
 void status_refresh(const FooterStats *fs);
 
+/* The busy light: status_set_busy(1) at the start of a turn, (0) at the end;
+   status_tick() advances and repaints the spinner while busy. Both no-op
+   unless the bar is pinned (interactive), so piped/one-shot runs are unaffected. */
+void status_set_busy(int busy);
+void status_tick(void);
+
 /* After Enter: wipe the prompt rows and reprint the line (NULL = it was
    empty). Keeps escape junk out of the transcript and redraws cleanly. */
 void prompt_done(const char *text);
