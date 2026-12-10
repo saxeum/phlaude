@@ -291,7 +291,9 @@ static void footer_text(buf *b, const FooterStats *fs) {
   else buf_addf(b, " $%.3f", fs->cost);
   buf_addc(b, ' ');
   ctx_bar(b, fs->ctx);
-  buf_adds(b, "  " MODEL_NAME " ");
+  buf_adds(b, "  ");
+  buf_adds(b, model_name());
+  buf_addc(b, ' ');
   if (fs->cancelled) {
     buf_adds(b, C_ERR);
     buf_adds(b, "\xe2\x80\xa2");

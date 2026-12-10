@@ -298,6 +298,26 @@ int api_init(const char *base, const char *key, int quiet) {
   return 0;
 }
 
+const char *model_pick(const char *envval, const char *def) {
+  return (envval && *envval) ? envval : def;
+}
+
+const char *model_id(void) {
+  static const char *cached;
+  if (!cached) cached = model_pick(getenv("CHAT_MODEL"), MODEL_ID);
+  return cached;
+}
+
+const char *model_name(void) {
+  static const char *cached;
+  if (!cached)
+    /* $CHAT_MODEL_NAME wins; else, so the label is never stale, fall back to
+       the overridden id if $CHAT_MODEL set one, and only then to MODEL_NAME. */
+    cached = model_pick(getenv("CHAT_MODEL_NAME"),
+                        model_pick(getenv("CHAT_MODEL"), MODEL_NAME));
+  return cached;
+}
+
 /* Feed raw SSE bytes: split on newlines and hand each complete line to
    handle_line. Exposed so the offline unit tests can drive the parser without
    a socket; the curl write callback is a thin wrapper over it. */
@@ -347,7 +367,12 @@ int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
   g_body.n = 0;
   if (g_body.p) g_body.p[0] = 0;
 
-  buf_adds(&g_body, "{\"model\":\"" MODEL_ID "\",\"stream\":true,"
+  buf_adds(&g_body, "{\"model\":\"");
+  { /* escaped: $CHAT_MODEL is user input and the id sits inside a JSON string */
+    const char *mid = model_id();
+    json_escape(&g_body, mid, strlen(mid));
+  }
+  buf_adds(&g_body, "\",\"stream\":true,"
                     "\"stream_options\":{\"include_usage\":true}");
   /* Pin the upstream provider: prompt caching is per-backend, so letting
      auto-routing pick a different provider per request defeats it (measured:
