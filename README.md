@@ -1,6 +1,6 @@
 # phlaude
 
-A CLI chat agent in C. One model (DeepSeek via OpenRouter), one tool (bash),
+A CLI chat agent in C. One model via OpenRouter, one tool (bash),
 streaming SSE, an evicting context window, and a keyboard-first terminal UI.
 
 `chat` is small on purpose: one transcript, one tool, no permission checks.
@@ -17,8 +17,7 @@ The program reads the key from the environment first, then falls back to
 ```
 OPENROUTER_API_KEY   your OpenRouter key      (env, or ~/.env)
 BRAVE_API_KEY        optional, for web search (tools/brave, env or ~/.env)
-CHAT_MODEL           model id to use, e.g. anthropic/claude-3.5
-                     (default deepseek/deepseek-v4.1-flash)
+CHAT_MODEL           OpenRouter model id to use
 CHAT_MODEL_NAME      short label for the footer (defaults to the model id)
 ```
 
@@ -45,8 +44,8 @@ chat -- -h               # pass "-h" to the model, not the CLI
 CHAT_MODEL=anthropic/claude-3.5 chat   # run a different model
 ```
 
-`CHAT_MODEL` picks any OpenRouter model id. The provider pin (below) is tuned
-for the default DeepSeek model; if you switch models, set `CHAT_PROVIDERS` to
+`CHAT_MODEL` picks any OpenRouter model id. The provider pin (below) targets a
+specific model's upstreams; when you switch models, set `CHAT_PROVIDERS` to
 upstreams that serve it (or to empty for OpenRouter's auto-routing).
 
 | Flag | Does |
@@ -68,7 +67,7 @@ Speed here is mostly about *not doing work*, not about doing it in C.
   sent — history only grows at the end (see [context control](#how-context-control-works)).
   A byte-identical prefix is exactly what a prompt cache keys on, so the provider
   re-uses the computation instead of re-reading the conversation.
-- **The upstream provider is pinned.** OpenRouter serves DeepSeek from 30+
+- **The upstream provider is pinned.** OpenRouter serves a model from many
   backends, and prompt caching is *per backend* — auto-routing sends two
   identical requests to two machines, so both miss. chat sends a
   `provider.order` (default `Together,BaseTen,CoreWeave,DeepInfra`,
