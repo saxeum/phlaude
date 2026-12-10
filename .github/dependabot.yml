@@ -1,0 +1,17 @@
+version: 2
+
+# Routine version updates. Security advisories already produce PRs through
+# Dependabot alerts; this covers the bumps nobody is told about.
+#
+# Nothing here auto-merges. Every PR runs the ci gate, so a bump that breaks
+# the build cannot reach master.
+updates:
+  # The pinned SHAs in ci.yml.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions:
+        patterns: ["*"]
