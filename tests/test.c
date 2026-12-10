@@ -205,6 +205,7 @@ static void test_sse_tool_calls(void) {
 static void test_columns(void) {
   CHECK(disp_cols("\xc2\xb7", 2) == 1);          /* U+00B7: 2 bytes, 1 column */
   CHECK(disp_cols("abc", 3) == 3);
+  CHECK(disp_cols("\033[1;32mab\033[0m", 13) == 2); /* colour is free */
   /* main() set a UTF-8 locale, so wide glyphs count two */
   CHECK(disp_cols("\xe4\xb8\xad\xe6\x96\x87", 6) == 4); /* 中文 */
   CHECK(disp_cols("\xf0\x9f\x98\x80", 4) == 2);         /* U+1F600 */

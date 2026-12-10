@@ -430,7 +430,7 @@ static int prompt_layout(const char *text, size_t len, size_t cur, int avail,
   int r = 0, col = 0;
   size_t i = 0;
   while (i < len) {
-    if (i == cur) { *cr = r; *cc = col; }
+    if (i <= cur) { *cr = r; *cc = col; } /* last glyph start at/before cur */
     if (text[i] == '\n') {
       r++, col = 0, i++;
     } else {
