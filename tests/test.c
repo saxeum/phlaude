@@ -568,6 +568,17 @@ static void test_providers_json(void) {
   buf_free(&d);
 }
 
+static void test_model_pick(void) {
+  /* override wins when non-empty */
+  CHECK_STR(model_pick("anthropic/claude-3.5", MODEL_ID),
+            "anthropic/claude-3.5");
+  /* empty or NULL falls back to the default */
+  CHECK_STR(model_pick("", MODEL_ID), MODEL_ID);
+  CHECK_STR(model_pick(NULL, MODEL_ID), MODEL_ID);
+  /* the default itself is the documented deepseek id */
+  CHECK_STR(model_pick(NULL, MODEL_NAME), MODEL_NAME);
+}
+
 static void test_tool_schema(void) {
   CHECK(strstr(bash_tool_desc(), "log") != NULL);
   buf p = {0};
@@ -765,6 +776,7 @@ int main(void) {
   test_trace_rec();
   test_tool_schema();
   test_providers_json();
+  test_model_pick();
   test_caps();
   test_pane_id();
   test_git_parse();

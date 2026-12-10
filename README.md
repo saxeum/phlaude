@@ -17,6 +17,9 @@ The program reads the key from the environment first, then falls back to
 ```
 OPENROUTER_API_KEY   your OpenRouter key      (env, or ~/.env)
 BRAVE_API_KEY        optional, for web search (tools/brave, env or ~/.env)
+CHAT_MODEL           model id to use, e.g. anthropic/claude-3.5
+                     (default deepseek/deepseek-v4.1-flash)
+CHAT_MODEL_NAME      short label for the footer (defaults to the model id)
 ```
 
 `tools/brave` shells out to Brave Search; `chat` finds it on `PATH`.
@@ -38,7 +41,13 @@ make debug      # ASAN/UBSAN build as ./chat-debug
 chat                     # interactive session
 chat "summarise src/ui.c"   # one-shot
 chat -- -h               # pass "-h" to the model, not the CLI
+
+CHAT_MODEL=anthropic/claude-3.5 chat   # run a different model
 ```
+
+`CHAT_MODEL` picks any OpenRouter model id. The provider pin (below) is tuned
+for the default DeepSeek model; if you switch models, set `CHAT_PROVIDERS` to
+upstreams that serve it (or to empty for OpenRouter's auto-routing).
 
 | Flag | Does |
 | ---- | ---- |

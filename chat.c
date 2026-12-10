@@ -423,8 +423,8 @@ int main(int argc, char **argv) {
               "\n"
               "ESC interrupts a turn and returns to the prompt (with --panes the\n"
               "line editor is off; ^C still cancels a running command).\n"
-              "Model: " MODEL_NAME " via OpenRouter. Key: $" KEY_NAME
-              " or ~/.env.\n"
+              "Model: %s via OpenRouter ($CHAT_MODEL overrides the id).\n"
+              "Key: $" KEY_NAME " or ~/.env.\n"
               "Web search: a `brave \"query\"` helper on PATH when a "
               "$BRAVE_API_KEY (env or ~/.env) is present.\n"
               "Context: whole oldest turns are dropped at $CHAT_CTX_TOKENS "
@@ -437,7 +437,7 @@ int main(int argc, char **argv) {
               "request; empty $CHAT_TRACE_DIR disables).\n"
               "Commands run unsandboxed as you; output goes to "
               "%s/<pid>-<n>.log (kept, never pruned).\n",
-              CTX_WATERMARK_PCT, log_dir());
+              model_id(), CTX_WATERMARK_PCT, log_dir());
       curl_global_cleanup();
       return 0;
     } else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) {
@@ -516,7 +516,7 @@ int main(int argc, char **argv) {
 
   trace_begin();
   if (one_shot) {
-    ewf(C_DIM, "[%s via %s | tool: bash]\n", MODEL_ID, base);
+    ewf(C_DIM, "[%s via %s | tool: bash]\n", model_id(), base);
     g_turn = 1;
     Msg *m = push_msg("user");
     m->content = prompt.p;
