@@ -26,6 +26,32 @@
 #define ST_FOOT_ROWS 3 /* the footer's own lines */
 static int g_pinned;
 static const FooterStats *g_last_fs; /* current stats, for a resize redraw */
+/* A braille spinner for the first footer cell. It spins only while a turn is
+   busy (streaming or running a tool), so the bar doubles as a "working" light;
+   idle it rests on a dim dot. */
+static const char *const SPIN[] = {"\xe2\xa0\x8b", "\xe2\xa0\x99",
+                                   "\xe2\xa0\xb9", "\xe2\xa0\xb8",
+                                   "\xe2\xa0\xbc", "\xe2\xa0\xb4",
+                                   "\xe2\xa0\xa6", "\xe2\xa0\xa7",
+                                   "\xe2\xa0\x87", "\xe2\xa0\x8f"};
+static int g_spin_frame; /* advanced by status_tick(), not by the clock */
+static int g_busy; /* a turn is streaming or running a tool: spin the light */
+
+/* Draw the leading spinner cell on the current row: a green spinner while a
+   turn is busy, a dim dot when idle. Always exactly one column + a space, so
+   the folder status never shifts. */
+static void draw_spinner(buf *b, int busy) {
+  if (!g_ui || !g_pinned) return;
+  if (busy) {
+    buf_adds(b, C_USER);
+    buf_adds(b, utf8_locale() ? SPIN[g_spin_frame % 10] : "*");
+  } else {
+    buf_adds(b, C_DIM);
+    buf_adds(b, utf8_locale() ? "\xc2\xb7" : "-");
+  }
+  buf_adds(b, C_RST);
+  buf_addc(b, ' ');
+}
 static int g_last_bottom = -1;       /* tx_bottom at the last layout, so a
                                         resize can clear the rows we vacated */
 static GitInfo g_git; /* cached repo state for footer line 1 */
@@ -152,6 +178,25 @@ void status_refresh(const FooterStats *fs) {
   draw_footer_bar(fs);
 }
 
+/* Mark the session busy/idle: (un)light the spinner. Cheap; call at the turn
+   boundary, not per token. A redraw happens at the next status_tick(). */
+void status_set_busy(int busy) { g_busy = busy; }
+
+/* Advance the spinner and repaint if the session is busy. Safe to call often
+   (it early-returns when idle or unpinned); the busy loops call it on a short
+   poll so the light animates. No-op in one-shot/piped runs. */
+void status_tick(void) {
+  if (!g_pinned || !g_last_fs || !g_busy) return;
+  /* The busy loops call this every few ms; repaint at ~10fps so the spinner
+     animates without redrawing the bar hundreds of times a second. */
+  static double last;
+  double t = now_s();
+  if (last != 0.0 && t - last < 0.09) return;
+  last = t;
+  g_spin_frame = (g_spin_frame + 1) % 10;
+  draw_footer_bar(g_last_fs);
+}
+
 /* A resize moved the terminal out from under us: reassert the scroll region at
    the new height and repaint the bar where it now belongs. Called from the
    editor when read() is interrupted by SIGWINCH, so the bar follows a drag of
@@ -269,6 +314,11 @@ static void footer_text(buf *b, const FooterStats *fs) {
   git_render(&git, &g_git);
   size_t gcols = disp_cols(git.p ? git.p : "", git.n);
   size_t room = width > 1 ? (size_t)width - 1 : 0;
+  /* the spinner owns the first two columns; the folder status follows it */
+  if (g_ui && g_pinned && room >= 2) {
+    draw_spinner(b, g_busy);
+    room -= 2;
+  }
   cwd_str(b, gcols < room ? room - gcols : 0);
   if (git.n) buf_add(b, git.p, git.n);
   buf_free(&git);

@@ -200,6 +200,8 @@ static int turn_end(FooterStats *fs, double gen, double ttft, long out, int rc) 
   fs->turn_out = out;
   fs->tok_s = gen > 0.05 ? (double)out / gen : 0.0;
   fs->cancelled = rc == -2;
+  status_set_busy(0);   /* the turn is done: rest the spinner on its idle dot */
+  status_refresh(fs);
   return rc;
 }
 
@@ -228,6 +230,7 @@ static int agent_turn(FooterStats *fs) {
   long out = 0;             /* tokens generated this turn */
   int retries = 0;          /* empty-response retries this turn */
   g_iter = 0;               /* tool-iteration counter within this turn */
+  status_set_busy(1);       /* light the footer spinner for the whole turn */
 
   for (int iter = 0; iter < MAX_ITER; iter++) {
     Stream st;

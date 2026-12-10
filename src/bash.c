@@ -14,6 +14,7 @@
 #include "json.h"
 #include "panes.h"
 #include "tty.h"
+#include "ui.h"
 
 /* Upper bound on what one command may put into the conversation. */
 #define MAX_PART (200 * 1024)  /* bytes per head/tail segment */
@@ -295,10 +296,12 @@ int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
       long nap_ms = (now_s() - t0) < 0.25 ? 4 : 20;
       double want = nap_ms < left * 1000.0 ? nap_ms : left * 1000.0;
       struct timespec ts = {0, (long)(want * 1e6)};
+      status_tick(); /* animate the busy light while the command runs */
       if (nanosleep(&ts, NULL) < 0 && errno == EINTR) continue;
     } else {
       long nap_ms = (now_s() - t0) < 0.25 ? 4 : 20;
       struct timespec ts = {0, nap_ms * 1000 * 1000};
+      status_tick(); /* animate the busy light while the command runs */
       nanosleep(&ts, NULL);
     }
   }
