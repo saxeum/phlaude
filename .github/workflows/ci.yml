@@ -1,0 +1,27 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libcurl4-openssl-dev libncurses-dev pkg-config
+
+      # The unit suite is the gate: it covers the SSE parser, the eviction
+      # arithmetic and the editor. It builds the modules under the same
+      # warnings the tree uses, so a regression cannot land quietly.
+      - name: Unit tests
+        run: make test
+
+      # The same suite under ASAN/UBSAN: turns a silent leak into a failure.
+      - name: Unit tests (ASAN/UBSAN)
+        run: make test-asan
