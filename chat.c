@@ -1,6 +1,7 @@
-/* chat.c -- a CLI chat agent with one tool and no permission checks.
+/* chat.c -- a CLI chat agent with two tools and no permission checks.
  *
- * One model (deepseek/deepseek-v4.1-flash on OpenRouter), one tool (bash).
+ * One model (deepseek/deepseek-v4.1-flash on OpenRouter), two tools
+ * (bash and herdr).
  * This file is the program: CLI, the conversation, the turn loop, and the
  * session. Everything else is a module with one job:
  *
@@ -9,8 +10,9 @@
  *   src/tty.c    styling, width, columns, escape sequences, raw mode, keys
  *   src/ui.c     footer, prompt, query history, line editor
  *   src/api.c    wire types, request building, SSE parsing, usage and cost
- *   src/bash.c   the tool: run it, log it, hand back its head and tail
- *   tools/brave  web search helper the tool can call by name
+ *   src/bash.c   the bash tool: run it, log it, hand back head and tail
+ *   src/herdr.c  the herdr tool: drive panes and agents (argv, no shell)
+ *   tools/brave  web search helper the bash tool can call by name
  *   src/panes.c  experimental Herdr pane view (--panes)
  *
  * Thinking is echoed live in grey italic; tool output is echoed as it is
@@ -40,6 +42,7 @@
 
 #include "src/api.h"
 #include "src/bash.h"
+#include "src/herdr.h"
 #include "src/ctx.h"
 #include "src/json.h"
 #include "src/panes.h"
@@ -113,42 +116,68 @@ static int run_tool_turn(Msg *m) {
     buf decoded = {0};
     if (t->args.n) jdec(&decoded, t->args.p, t->args.n);
 
+    /* Two tools share this loop; pick by the call's name. A missing/unknown
+       name defaults to bash (what single-tool history sent). */
+    int is_herdr = t->name && !strcmp(t->name, "herdr");
+
     buf result = {0};
     BashArgs a = {0};
+    HerdrArgs h = {0};
+    /* The echoed command line (conversation header / tool pane) differs per
+       tool: bash shows the raw string, herdr re-joins its argv. */
+    const char *raw = decoded.p ? decoded.p : "";
     if (interrupted || g_cancel) {
       interrupted = 1;
       buf_adds(&result, "[skipped: interrupted by user]\n");
-    } else if (!decoded.p || !parse_bash_args(decoded.p, &a)) {
-      ewf(C_ERR, "[bash] bad arguments: %s\n", decoded.p ? decoded.p : "");
-      buf_addf(&result, "[error] could not parse arguments: %s\n",
-               decoded.p ? decoded.p : "");
+    } else if (is_herdr ? !parse_herdr_args(raw, &h) : !parse_bash_args(raw, &a)) {
+      ewf(C_ERR, "[%s] bad arguments: %s\n", is_herdr ? "herdr" : "bash", raw);
+      buf_addf(&result, "[error] could not parse arguments: %s\n", raw);
     } else {
       char logpath[4200];
       snprintf(logpath, sizeof logpath, "%s/%d-%d.log", log_dir(), (int)getpid(),
                ++seq);
-      /* The [bash] header belongs to the conversation; the command line and
-         its output belong to the tool pane when it is up. */
-      fprintf(stderr, "%s[bash] %s%s\n", C_TOOL,
-              a.description ? a.description : "", C_RST);
+      /* The header belongs to the conversation; the command line and its
+         output belong to the tool pane when it is up. */
+      const char *label = is_herdr ? "herdr" : "bash";
+      const char *sum = is_herdr ? (h.desc ? h.desc : "") : (a.description ? a.description : "");
+      fprintf(stderr, "%s[%s] %s%s\n", C_TOOL, label, sum, C_RST);
+      buf cmd = {0};
+      if (is_herdr) {
+        buf_adds(&cmd, "herdr");
+        for (int i = 1; h.argv[i]; i++) {
+          buf_addc(&cmd, ' ');
+          /* quote a token with spaces so the echo reads back as typed */
+          int sp = strpbrk(h.argv[i], " \t") != NULL;
+          if (sp) buf_addc(&cmd, '\'');
+          buf_adds(&cmd, h.argv[i]);
+          if (sp) buf_addc(&cmd, '\'');
+        }
+      } else {
+        buf_adds(&cmd, a.command);
+      }
       if (panes_active()) {
         buf c = {0};
         buf_adds(&c, C_TOOL);
         buf_adds(&c, "$ ");
-        buf_adds(&c, a.command);
+        buf_copy(&c, &cmd);
         buf_adds(&c, C_RST);
         buf_addc(&c, '\n');
         panes_tool(c.p, c.n);
         buf_free(&c);
       } else {
-        fprintf(stderr, "$ %s%s", a.command, C_RST);
+        fprintf(stderr, "$ %s%s", cmd.p, C_RST);
         fputc('\n', stderr);
       }
+      buf_free(&cmd);
       fflush(stderr);
-      if (run_bash(a.command, a.async_ms, logpath, &result)) interrupted = 1;
+      if (is_herdr ? run_herdr(h.argv, h.async_ms, logpath, &result)
+                   : run_bash(a.command, a.async_ms, logpath, &result))
+        interrupted = 1;
     }
 
-    bash_args_free(&a); /* frees whatever parse_bash_args allocated,
-                           on every path, including a refusal */
+    bash_args_free(&a); /* frees whatever either parser allocated, on every
+                           path, including a refusal (leaks under ASAN else) */
+    herdr_args_free(&h);
     if (!result.p) buf_adds(&result, "(no output)\n");
     cap_result(&result);
     Msg *tm = push_msg("tool");
@@ -497,11 +526,15 @@ int main(int argc, char **argv) {
     localtime_r(&t, &tm);
     strftime(date, sizeof date, "%Y-%m-%d", &tm);
     snprintf(sys, sizeof sys,
-             "You are a command-line coding agent. You have exactly one tool: "
-             "bash. Commands you send run immediately as the current user with "
-             "no permission checks, so choose them yourself and never ask the "
-             "user to run anything. Prefer reading files and running commands "
-             "over guessing. Keep your prose terse; the human reads it in a "
+             "You are a command-line coding agent. You have two tools: "
+             "`bash` (a shell) and `herdr` (the Herdr terminal workspace "
+             "manager). Commands you send run immediately as the current user "
+             "with no permission checks, so choose them yourself and never ask "
+             "the user to run anything. Prefer reading files and running "
+             "commands over guessing. Reach for `herdr` whenever the task "
+             "involves panes, agents, tabs or workspaces in a running Herdr "
+             "session -- and prefer it over shelling out to the `herdr` CLI "
+             "through `bash`. Keep your prose terse; the human reads it in a "
              "terminal.%s Working directory: %s. OS: Linux. Date: %s.",
              have_search
                  ? " A `brave \"query\"` helper is on PATH for web search: it "
@@ -519,7 +552,7 @@ int main(int argc, char **argv) {
 
   trace_begin();
   if (one_shot) {
-    ewf(C_DIM, "[%s via %s | tool: bash]\n", model_id(), base);
+    ewf(C_DIM, "[%s via %s | tools: bash, herdr]\n", model_id(), base);
     g_turn = 1;
     Msg *m = push_msg("user");
     m->content = prompt.p;

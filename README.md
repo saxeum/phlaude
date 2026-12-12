@@ -1,9 +1,11 @@
 # phlaude-code
 
-A CLI chat agent in C. One model via OpenRouter, one tool (bash),
-streaming SSE, an evicting context window, and a keyboard-first terminal UI.
+A CLI chat agent in C. One model via OpenRouter, two tools (bash and
+herdr), streaming SSE, an evicting context window, and a keyboard-first
+terminal UI.
 
-`chat` is small on purpose: one transcript, one tool, no permission checks.
+`chat` is small on purpose: one transcript, two tools (`bash` and
+`herdr`), no permission checks.
 Commands the model sends run immediately as you, so treat it as a sharp knife.
 
 The feature this repo is really about is the **Herdr pane view** (`--panes`) —
@@ -119,6 +121,38 @@ hit and cost, and a what-if for compacting now. `/reset` clears history.
 `CONTEXT.md` has the full design and the measurements.
 
 
+## The herdr tool
+
+`chat` advertises two tools, not one. Alongside `bash` there is `herdr`, a thin
+front end to the [Herdr](https://github.com/herdrdev/herdr) CLI for driving
+panes and agents in a running session:
+
+```
+{"command": "pane list"}
+{"command": "pane read w1:p2 --lines 50"}
+{"command": "pane run w1:p2 \"npm test\""}
+{"command": "agent prompt reviewer \"review this change\""}
+```
+
+Why its own tool and not just a `herdr` on `PATH` the `bash` tool can call? The
+lesson from `brave`: a capability the model only meets as prose ("a `brave`
+helper is on `PATH`") gets forgotten — it flails in thinking instead of reaching
+for it. A tool-schema entry is sampled every turn, so the model *sees* `herdr`
+and picks it. The system prompt backs this up with one line ("prefer `herdr`
+over shelling out to the CLI").
+
+The implementation is deliberately dumb and stays out of the quoting business:
+the `command` string is split into an argument vector (double quotes group a
+phrase; a backslash escapes) and handed to `execvp("herdr", …)`. Text bound for
+a pane is never re-parsed by a shell, so it never needs escaping. A bare
+`pane <cmd>` is completed to `pane run <cmd>`, so a model that thinks in bash
+still runs its command in the pane instead of being rejected. Both tools share
+one runner (`run_program`), so the log, head/tail cap, ESC interrupt and
+`async_after_ms` backgrounding behave identically.
+
+Off unless a `herdr` session is running; when `execvp` cannot find the binary,
+the tool simply returns an error to the model.
+
 ## The Herdr pane view (`--panes`)
 
 A long `find /` or a slow build scrolls the conversation away, and a streaming
@@ -194,7 +228,8 @@ make test-pty   # drive the real binary on a pty (Up/Down history, caret)
 | ---- | --- |
 | `chat.c` | the program: CLI, conversation, turn loop, session |
 | `src/api.c` | wire types, request building, SSE parsing, usage and cost |
-| `src/bash.c` | the tool: run it, log it, hand back head and tail |
+| `src/bash.c` | the `bash` tool: run it, log it, hand back head and tail |
+| `src/herdr.c` | the `herdr` tool: split cmd into argv, execvp the Herdr CLI |
 | `src/ctx.c` | context eviction under a token budget |
 | `src/ui.c`, `src/tty.c` | footer, prompt, history, line editor, styling |
 | `src/panes.c` | the Herdr pane view |

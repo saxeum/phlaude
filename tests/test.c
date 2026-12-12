@@ -19,6 +19,7 @@
 #include "../src/caps.h"
 #include "../src/ctx.h"
 #include "../src/git.h"
+#include "../src/herdr.h"
 #include "../src/json.h"
 #include "../src/panes.h"
 #include "../src/trace.h"
@@ -597,6 +598,21 @@ static void test_tool_schema(void) {
   }
   CHECK(depth == 0);
   buf_free(&p);
+
+  /* the request advertises both tools, in one well-formed array */
+  buf cat = {0};
+  tools_json(&cat);
+  CHECK(cat.p && cat.p[0] == '[');
+  CHECK(strstr(cat.p, "\"name\":\"bash\"") != NULL);
+  CHECK(strstr(cat.p, "\"name\":\"herdr\"") != NULL);
+  int cd = 0, cb = 0;
+  for (const char *s2 = cat.p; *s2; s2++) {
+    if (*s2 == '{') cb++; else if (*s2 == '}') cb--;
+    else if (*s2 == '[') cd++; else if (*s2 == ']') cd--;
+    CHECK(cb >= 0 && cd >= 0);
+  }
+  CHECK(cb == 0 && cd == 0);
+  buf_free(&cat);
 }
 
 /* The brave helper, offline: BRAVE_FIXTURE makes it shape a saved response
@@ -755,6 +771,86 @@ static void test_git_render(void) {
   buf_free(&b);
 }
 
+static void test_split_argv(void) {
+  char **v = NULL;
+  CHECK(split_argv("pane list", &v) == 2);
+  CHECK_STR(v[0], "pane");
+  CHECK_STR(v[1], "list");
+  argv_free(v);
+
+  /* double quotes keep a phrase together and are stripped */
+  CHECK(split_argv("pane run w1:p2 \"npm test\"", &v) == 4);
+  CHECK_STR(v[0], "pane");
+  CHECK_STR(v[1], "run");
+  CHECK_STR(v[2], "w1:p2");
+  CHECK_STR(v[3], "npm test");
+  argv_free(v);
+
+  /* single quotes do the same */
+  CHECK(split_argv("send-text 'a b'", &v) == 2);
+  CHECK_STR(v[1], "a b");
+  argv_free(v);
+
+  /* backslash escapes the next char outside single quotes */
+  CHECK(split_argv("a\\ b c", &v) == 2);
+  CHECK_STR(v[0], "a b");
+  CHECK_STR(v[1], "c");
+  argv_free(v);
+
+  CHECK(split_argv("   ", &v) == 0);
+  argv_free(v);
+}
+
+static void test_herdr_args(void) {
+  HerdrArgs a;
+  /* a plain subcommand keeps its shape, with "herdr" prepended */
+  CHECK(parse_herdr_args("{\"command\":\"pane list\",\"description\":\"d\"}", &a));
+  CHECK_STR(a.argv[0], "herdr");
+  CHECK_STR(a.argv[1], "pane");
+  CHECK_STR(a.argv[2], "list");
+  CHECK(a.argv[3] == NULL);
+  CHECK_STR(a.desc, "d");
+  CHECK(a.async_ms == 120000);
+  herdr_args_free(&a);
+
+  /* a bare `pane <cmd>` is completed to `pane run <cmd>` */
+  CHECK(parse_herdr_args("{\"command\":\"pane echo hi\",\"description\":\"d\"}", &a));
+  CHECK_STR(a.argv[1], "pane");
+  CHECK_STR(a.argv[2], "run");
+  CHECK_STR(a.argv[3], "echo");
+  CHECK_STR(a.argv[4], "hi");
+  herdr_args_free(&a);
+
+  /* a real pane verb is left alone (read is a verb) */
+  CHECK(parse_herdr_args("{\"command\":\"pane read w1:p2\",\"description\":\"d\"}", &a));
+  CHECK_STR(a.argv[2], "read");
+  herdr_args_free(&a);
+
+  /* agent prompt with quoted text survives as one argv slot */
+  CHECK(parse_herdr_args(
+      "{\"command\":\"agent prompt reviewer \\\"check\\\"\","
+      "\"description\":\"d\"}", &a));
+  CHECK_STR(a.argv[1], "agent");
+  CHECK_STR(a.argv[2], "prompt");
+  CHECK_STR(a.argv[3], "reviewer");
+  CHECK_STR(a.argv[4], "check");
+  herdr_args_free(&a);
+
+  CHECK(parse_herdr_args("{\"command\":\"\",\"description\":\"d\"}", &a) == 0);
+  herdr_args_free(&a);
+  CHECK(parse_herdr_args("{\"description\":\"no cmd\"}", &a) == 0);
+  herdr_args_free(&a);
+
+  /* the schema says what the tool is for */
+  CHECK(strstr(herdr_tool_desc(), "Herdr") != NULL);
+  CHECK(strstr(herdr_tool_desc(), "pane") != NULL);
+  buf p = {0};
+  herdr_tool_params(&p);
+  CHECK(p.p && strstr(p.p, "\"command\"") != NULL);
+  CHECK(strstr(p.p, "\"required\":[\"command\",\"description\"]") != NULL);
+  buf_free(&p);
+}
+
 int main(void) {
   setlocale(LC_CTYPE, "C.UTF-8"); /* as chat's main() does; utf8_locale caches */
   test_buf();
@@ -765,6 +861,8 @@ int main(void) {
   test_columns();
   test_ansi();
   test_bash_args();
+  test_split_argv();
+  test_herdr_args();
   test_log_summary();
   test_cap_result();
   test_evict();
