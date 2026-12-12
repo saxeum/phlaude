@@ -398,67 +398,108 @@ void tools_json(buf *o) {
   buf_addc(o, ']');
 }
 
-int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
-  g_body.n = 0;
-  if (g_body.p) g_body.p[0] = 0;
+/* One message as JSON. Shared by the wire request and the -v dump so both
+   emit byte-identical bytes: reasoning_content is never sent back (the API
+   rejects it in input, and where it is accepted it doubles the input tokens). */
+static void msg_json(buf *o, const Msg *m) {
+  buf_adds(o, "{\"role\":\"");
+  buf_adds(o, m->role);
+  buf_addc(o, '"');
+  if (m->content) {
+    buf_adds(o, ",\"content\":\"");
+    json_escape(o, m->content, strlen(m->content));
+    buf_addc(o, '"');
+  } else {
+    buf_adds(o, ",\"content\":null");
+  }
+  if (m->tcs && m->ntc) {
+    buf_adds(o, ",\"tool_calls\":[");
+    for (int k = 0; k < m->ntc; k++) {
+      ToolCall *t = &m->tcs[k];
+      if (k) buf_addc(o, ',');
+      buf_adds(o, "{\"id\":\"");
+      json_escape(o, t->id ? t->id : "", t->id ? strlen(t->id) : 0);
+      buf_adds(o, "\",\"type\":\"function\",\"function\":{\"name\":\"");
+      json_escape(o, t->name ? t->name : "bash", t->name ? strlen(t->name) : 4);
+      buf_adds(o, "\",\"arguments\":\"");
+      buf_add(o, t->args.p ? t->args.p : "", t->args.n); /* already escaped */
+      buf_adds(o, "\"}}");
+    }
+    buf_addc(o, ']');
+  }
+  if (m->tool_call_id) {
+    buf_adds(o, ",\"tool_call_id\":\"");
+    json_escape(o, m->tool_call_id, strlen(m->tool_call_id));
+    buf_addc(o, '"');
+  }
+  buf_addc(o, '}');
+}
 
-  buf_adds(&g_body, "{\"model\":\"");
+/* The request's fixed prefix: model, stream options, provider pin, and the
+   opening of "messages". Everything before the first message. Shared by the
+   wire request and the dump (see DEFAULT_PROVIDERS in api.h). */
+static void request_prologue(buf *o) {
+  buf_adds(o, "{\"model\":\"");
   { /* escaped: $CHAT_MODEL is user input and the id sits inside a JSON string */
     const char *mid = model_id();
-    json_escape(&g_body, mid, strlen(mid));
+    json_escape(o, mid, strlen(mid));
   }
-  buf_adds(&g_body, "\",\"stream\":true,"
-                    "\"stream_options\":{\"include_usage\":true}");
-  /* Pin the upstream provider: prompt caching is per-backend, so letting
-     auto-routing pick a different provider per request defeats it (measured:
-     pinned ~94% cache hit, unpinned scattered 0/94/0%). See api.h. */
+  buf_adds(o, "\",\"stream\":true,"
+              "\"stream_options\":{\"include_usage\":true}");
   {
     const char *pv = getenv("CHAT_PROVIDERS");
-    providers_json(&g_body, pv ? pv : DEFAULT_PROVIDERS);
+    providers_json(o, pv ? pv : DEFAULT_PROVIDERS);
   }
-  buf_adds(&g_body, ",\"messages\":[");
+  buf_adds(o, ",\"messages\":[");
+}
+
+/* The whole request body into g_body. The single place the wire bytes are
+   assembled: stream_request() is the only caller that then *sends* them. */
+static void request_body(const Msg *msgs, int nmsgs) {
+  g_body.n = 0;
+  if (g_body.p) g_body.p[0] = 0;
+  request_prologue(&g_body);
   for (int i = 0; i < nmsgs; i++) {
-    const Msg *m = &msgs[i];
     if (i) buf_addc(&g_body, ',');
-    buf_adds(&g_body, "{\"role\":\"");
-    buf_adds(&g_body, m->role);
-    buf_addc(&g_body, '"');
-    if (m->content) {
-      buf_adds(&g_body, ",\"content\":\"");
-      json_escape(&g_body, m->content, strlen(m->content));
-      buf_addc(&g_body, '"');
-    } else {
-      buf_adds(&g_body, ",\"content\":null");
-    }
-    /* reasoning_content is never sent back: the API rejects it in input,
-       and where it is accepted it doubles the input token count. */
-    if (m->tcs && m->ntc) {
-      buf_adds(&g_body, ",\"tool_calls\":[");
-      for (int k = 0; k < m->ntc; k++) {
-        ToolCall *t = &m->tcs[k];
-        if (k) buf_addc(&g_body, ',');
-        buf_adds(&g_body, "{\"id\":\"");
-        json_escape(&g_body, t->id ? t->id : "", t->id ? strlen(t->id) : 0);
-        buf_adds(&g_body, "\",\"type\":\"function\",\"function\":{\"name\":\"");
-        json_escape(&g_body, t->name ? t->name : "bash", t->name ? strlen(t->name) : 4);
-        buf_adds(&g_body, "\",\"arguments\":\"");
-        buf_add(&g_body, t->args.p ? t->args.p : "", t->args.n); /* already escaped */
-        buf_adds(&g_body, "\"}}");
-      }
-      buf_addc(&g_body, ']');
-    }
-    if (m->tool_call_id) {
-      buf_adds(&g_body, ",\"tool_call_id\":\"");
-      json_escape(&g_body, m->tool_call_id, strlen(m->tool_call_id));
-      buf_addc(&g_body, '"');
-    }
-    buf_addc(&g_body, '}');
+    msg_json(&g_body, &msgs[i]);
   }
   buf_adds(&g_body, "],\"tools\":");
   tools_json(&g_body);
   buf_addc(&g_body, '}');
+}
 
-  curl_easy_setopt(g_curl, CURLOPT_POSTFIELDS, g_body.p);
+/* -v: print the request that would be sent, without sending it. The messages
+   are capped at max_msgs (0 = all) so the system prompt and the first exchange
+   are visible at the top; the tools array follows, unabridged. Pretty-printed
+   JSON on out, so it reads and pipes to jq. */
+void request_dump(const Msg *msgs, int nmsgs, int max_msgs, FILE *out) {
+  int n = max_msgs > 0 && max_msgs < nmsgs ? max_msgs : nmsgs;
+  buf req = {0};
+  request_prologue(&req);
+  for (int i = 0; i < n; i++) {
+    if (i) buf_addc(&req, ',');
+    msg_json(&req, &msgs[i]);
+  }
+  buf_adds(&req, "]}");
+  buf pretty = {0};
+  jpretty(&pretty, req.p ? req.p : "", req.n);
+  fprintf(out, "%s\n", pretty.p ? pretty.p : "");
+  buf_free(&pretty);
+
+  buf tools = {0};
+  tools_json(&tools);
+  buf tpretty = {0};
+  jpretty(&tpretty, tools.p ? tools.p : "", tools.n);
+  fprintf(out, "tools:\n%s\n", tpretty.p ? tpretty.p : "");
+  buf_free(&tpretty);
+  buf_free(&tools);
+  buf_free(&req);
+}
+
+int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
+  request_body(msgs, nmsgs);
+
+  curl_easy_setopt(g_curl, CURLOPT_POSTFIELDS, g_body.p);  curl_easy_setopt(g_curl, CURLOPT_POSTFIELDS, g_body.p);
   curl_easy_setopt(g_curl, CURLOPT_POSTFIELDSIZE, (long)g_body.n);
   curl_easy_setopt(g_curl, CURLOPT_WRITEDATA, st);
 

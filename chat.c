@@ -446,6 +446,8 @@ int main(int argc, char **argv) {
   }
 
   int quiet = 0, one_shot = 0, want_panes = 0, no_agent = 0;
+  int want_dump = 0;      /* -v: print the request head and exit */
+  int dump_msgs = 3;      /* -v: messages to show (system + first exchange) */
   const char *resume_id = getenv("CHAT_SESSION_ID");
   buf prompt = {0};
   for (int i = 1; i < argc; i++) {
@@ -457,6 +459,8 @@ int main(int argc, char **argv) {
               "  no arguments   interactive session (/reset, /context, /exit)\n"
               "  prompt ...     one-shot: run the turn and exit\n"
               "  -q, --quiet    hide the model's reasoning\n"
+              "  -v, --dump     print the request head (system prompt, first\n"
+              "                 exchange, tools) and exit; -n N caps messages\n"
               "  --resume ID    reuse session ID (also $CHAT_SESSION_ID)\n"
               "  --no-agent     do not report to Herdr\n"
               "  --panes        experimental: reasoning and tool output in\n"
@@ -483,6 +487,13 @@ int main(int argc, char **argv) {
       return 0;
     } else if (!strcmp(a, "-q") || !strcmp(a, "--quiet")) {
       quiet = 1;
+    } else if (!strcmp(a, "-v") || !strcmp(a, "--dump")) {
+      want_dump = 1;
+    } else if (!strcmp(a, "-n") || !strcmp(a, "--head")) {
+      if (i + 1 >= argc) die("-n needs a message count");
+      dump_msgs = atoi(argv[++i]);
+    } else if (!strncmp(a, "-n", 2) && a[2]) {
+      dump_msgs = atoi(a + 2);
     } else if (!strcmp(a, "--panes")) {
       want_panes = 1;
     } else if (!strcmp(a, "--no-agent")) {
@@ -515,14 +526,18 @@ int main(int argc, char **argv) {
     char path[4096];
     snprintf(path, sizeof path, "%s/.env", home ? home : ".");
     keybuf = env_file_get(path, KEY_NAME);
-    if (!keybuf) die("%s not set and not found in %s", KEY_NAME, path);
+    /* -v prints the request without sending it, so no key is needed to peek:
+       only a real turn must have one. */
+    if (!keybuf && !want_dump) die("%s not set and not found in %s", KEY_NAME, path);
     key = keybuf;
   }
   const char *base = getenv("OPENROUTER_API_BASE");
   if (!base || !*base) base = DEFAULT_BASE;
 
-  if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) die("curl_global_init failed");
-  api_init(base, key, quiet);
+  if (!want_dump) {
+    if (curl_global_init(CURL_GLOBAL_DEFAULT) != 0) die("curl_global_init failed");
+    api_init(base, key, quiet);
+  }
   status_git_refresh(); /* repo state for the footer: once now, refreshed per prompt */
   if (want_panes && panes_init()) {
     /* The pane view only takes over reasoning and tool output; the
@@ -587,6 +602,16 @@ int main(int argc, char **argv) {
     m->content = xstrdup(sys);
   }
   free(cwd);
+
+  /* -v: the exact prefix the model sees -- the system prompt and the opening
+     exchange -- plus the tool schema, with nothing sent. Peek only; no key,
+     session or agent is touched. */
+  if (want_dump) {
+    request_dump(g_msgs, g_nmsg, dump_msgs, stdout);
+    hist_free();
+    curl_global_cleanup();
+    return 0;
+  }
 
   int rc = 0;
 
@@ -655,6 +680,10 @@ int main(int argc, char **argv) {
         memset(&g_foot, 0, sizeof g_foot);
         g_last_ptok = 0;
         ewf(C_DIM, "[history cleared]\n");
+        continue;
+      }
+      if (!strcmp(line, "/head") || !strcmp(line, "/dump")) {
+        request_dump(g_msgs, g_nmsg, 3, stderr);
         continue;
       }
       if (!strcmp(line, "/context")) {

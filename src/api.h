@@ -3,6 +3,8 @@
 #ifndef CHAT_API_H
 #define CHAT_API_H
 
+#include <stdio.h>
+
 #include "util.h"
 
 #define MAX_TOOL_CALLS 16
@@ -104,5 +106,11 @@ void providers_json(buf *o, const char *csv);
 
 /* One request for the whole conversation. 0 ok, -1 error, -2 interrupted. */
 int stream_request(Stream *st, const Msg *msgs, int nmsgs);
+
+/* The request that would be sent, printed as pretty JSON: the model, provider
+   pin and the first max_msgs messages (the system prompt and the opening
+   exchange), then the tool schema. Nothing is sent. max_msgs <= 0 means all.
+   Backs `chat -v` and the `/head` command. */
+void request_dump(const Msg *msgs, int nmsgs, int max_msgs, FILE *out);
 
 #endif
