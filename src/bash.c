@@ -228,8 +228,12 @@ static void drain_to(int fd, char *b, size_t bn, long *nl, int *ef) {
   }
 }
 
-/* Run cmd; echo its output live, collect head/tail into out. */
-int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
+/* Run a program to completion; echo its output live, collect head/tail into
+   out. How argv is interpreted (a bash string vs. an argv vector) is chosen
+   by the spawn helper below, so bash and the herdr tool share this whole
+   poll/interrupt/async/log loop. */
+int run_program(char *const argv[], int argv_is_bash, long async_ms,
+                const char *logpath, buf *out) {
   int logfd = open(logpath, O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC | O_LARGEFILE,
                    0600);
   if (logfd < 0) {
@@ -247,7 +251,8 @@ int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
     dup2(logfd, 1);
     dup2(logfd, 2);
     close(logfd);
-    execl("/bin/bash", "bash", "-c", cmd, (char *)NULL);
+    if (argv_is_bash) execl("/bin/bash", "bash", "-c", argv[0], (char *)NULL);
+    else execvp(argv[0], argv);
     _exit(127);
   }
   close(logfd);
@@ -373,6 +378,12 @@ int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
   fflush(stdout);
   fflush(stderr);
   return 0;
+}
+
+/* The bash tool: one command string, run by /bin/bash -c. */
+int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out) {
+  char *argv[2] = {(char *)cmd, NULL};
+  return run_program(argv, 1, async_ms, logpath, out);
 }
 
 const char *bash_tool_desc(void) {

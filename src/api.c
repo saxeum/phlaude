@@ -7,7 +7,9 @@
 #include <curl/curl.h>
 
 #include "api.h"
+#include "backend.h"
 #include "bash.h"
+#include "herdr.h"
 #include "panes.h"
 #include "json.h"
 #include "tty.h"
@@ -364,6 +366,38 @@ void providers_json(buf *o, const char *csv) {
   buf_adds(o, "],\"allow_fallbacks\":true}");
 }
 
+/* Serialize the tool catalog: the "tools" array of the request body. Kept as
+   its own function so a unit test can brace-check it without a socket.
+
+   bash is always advertised. herdr appears only when a Herdr actually wraps
+   this agent (backend() != BK_NONE): inside the CLI it drives `herdr`, inside
+   the desktop app it drives `herdr-app`/`hc`. With no Herdr around, offering
+   the tool would only invite calls that cannot work. */
+void tools_json(buf *o) {
+  buf_addc(o, '[');
+  /* bash: the shell. */
+  buf_adds(o, "{\"type\":\"function\",\"function\":{\"name\":\"bash\",");
+  buf_adds(o, "\"description\":\"");
+  json_escape(o, bash_tool_desc(), strlen(bash_tool_desc()));
+  buf_adds(o, "\",\"parameters\":");
+  bash_tool_params(o);
+  buf_adds(o, "}}");
+  /* herdr: panes and agents. Registered as its own tool, not a PATH helper,
+     so the model sees it in the schema every turn and actually reaches for it
+     (the lesson from brave). */
+  Backend b = backend();
+  if (b != BK_NONE) {
+    buf_adds(o, ",{\"type\":\"function\",\"function\":{\"name\":\"herdr\",");
+    buf_adds(o, "\"description\":\"");
+    const char *d = herdr_tool_desc_b(b);
+    json_escape(o, d, strlen(d));
+    buf_adds(o, "\",\"parameters\":");
+    herdr_tool_params_b(o, b);
+    buf_adds(o, "}}");
+  }
+  buf_addc(o, ']');
+}
+
 int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
   g_body.n = 0;
   if (g_body.p) g_body.p[0] = 0;
@@ -420,12 +454,9 @@ int stream_request(Stream *st, const Msg *msgs, int nmsgs) {
     }
     buf_addc(&g_body, '}');
   }
-  buf_adds(&g_body, "],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"bash\",");
-  buf_adds(&g_body, "\"description\":\"");
-  json_escape(&g_body, bash_tool_desc(), strlen(bash_tool_desc()));
-  buf_adds(&g_body, "\",\"parameters\":");
-  bash_tool_params(&g_body);
-  buf_adds(&g_body, "}}]}");
+  buf_adds(&g_body, "],\"tools\":");
+  tools_json(&g_body);
+  buf_addc(&g_body, '}');
 
   curl_easy_setopt(g_curl, CURLOPT_POSTFIELDS, g_body.p);
   curl_easy_setopt(g_curl, CURLOPT_POSTFIELDSIZE, (long)g_body.n);

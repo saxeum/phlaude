@@ -66,6 +66,10 @@ typedef struct {
 
 void stream_free(Stream *st);
 
+/* Serialize the tool catalog (the request body's "tools" array). Exposed so
+   the tests can brace-check it and confirm both tools are present. */
+void tools_json(buf *o);
+
 /* Close an open reasoning block: finish the line, restore the terminal's
    colour. Safe to call when no block is open. */
 void thinking_close(Stream *st);

@@ -24,6 +24,13 @@ const char *log_dir(void);
    in out. Returns 1 if the user interrupted it with ESC. */
 int run_bash(const char *cmd, long async_ms, const char *logpath, buf *out);
 
+/* The shared runner beneath run_bash and run_herdr: spawn argv, poll the log,
+   honour ESC and the async deadline, leave an overrun in its own process
+   group. argv_is_bash runs argv[0] through `/bin/bash -c`; otherwise argv is
+   exec'd directly. Returns 1 if the user interrupted it with ESC. */
+int run_program(char *const argv[], int argv_is_bash, long async_ms,
+                const char *logpath, buf *out);
+
 /* Head/tail summary of a finished log into out; nl is its line count as
    counted while draining. Returns the line count. Exposed for tests. */
 long log_summary(int fd, const char *path, buf *out, long nl);
