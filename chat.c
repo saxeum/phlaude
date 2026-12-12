@@ -41,6 +41,7 @@
 
 #include <curl/curl.h>
 
+#include "src/agent.h"
 #include "src/api.h"
 #include "src/backend.h"
 #include "src/bash.h"
@@ -48,6 +49,7 @@
 #include "src/ctx.h"
 #include "src/json.h"
 #include "src/panes.h"
+#include "src/session.h"
 #include "src/trace.h"
 #include "src/tty.h"
 #include "src/ui.h"
@@ -232,6 +234,7 @@ static int turn_end(FooterStats *fs, double gen, double ttft, long out, int rc) 
   fs->tok_s = gen > 0.05 ? (double)out / gen : 0.0;
   fs->cancelled = rc == -2;
   status_set_busy(0);   /* the turn is done: rest the spinner on its idle dot */
+  agent_state("idle", NULL); /* and back at the prompt, ready for input */
   status_refresh(fs);
   return rc;
 }
@@ -262,6 +265,7 @@ static int agent_turn(FooterStats *fs) {
   int retries = 0;          /* empty-response retries this turn */
   g_iter = 0;               /* tool-iteration counter within this turn */
   status_set_busy(1);       /* light the footer spinner for the whole turn */
+  agent_state("working", NULL); /* tell Herdr this pane is busy */
 
   for (int iter = 0; iter < MAX_ITER; iter++) {
     Stream st;
@@ -441,7 +445,8 @@ int main(int argc, char **argv) {
     free(bk);
   }
 
-  int quiet = 0, one_shot = 0, want_panes = 0;
+  int quiet = 0, one_shot = 0, want_panes = 0, no_agent = 0;
+  const char *resume_id = getenv("CHAT_SESSION_ID");
   buf prompt = {0};
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
@@ -452,6 +457,8 @@ int main(int argc, char **argv) {
               "  no arguments   interactive session (/reset, /context, /exit)\n"
               "  prompt ...     one-shot: run the turn and exit\n"
               "  -q, --quiet    hide the model's reasoning\n"
+              "  --resume ID    reuse session ID (also $CHAT_SESSION_ID)\n"
+              "  --no-agent     do not report to Herdr\n"
               "  --panes        experimental: reasoning and tool output in\n"
               "                 Herdr panes beside this one\n"
               "\n"
@@ -478,6 +485,13 @@ int main(int argc, char **argv) {
       quiet = 1;
     } else if (!strcmp(a, "--panes")) {
       want_panes = 1;
+    } else if (!strcmp(a, "--no-agent")) {
+      no_agent = 1;
+    } else if (!strcmp(a, "--resume")) {
+      if (i + 1 >= argc) die("--resume needs a session id");
+      resume_id = argv[++i];
+    } else if (!strncmp(a, "--resume=", 9)) {
+      resume_id = a + 9;
     } else if (!strcmp(a, "--")) {
       for (i++; i < argc; i++) {
         if (prompt.n) buf_addc(&prompt, ' ');
@@ -576,6 +590,11 @@ int main(int argc, char **argv) {
 
   int rc = 0;
 
+  session_open(resume_id);
+  if (!no_agent) agent_begin();
+  if (session_restored())
+    ewf(C_DIM, "[resumed session %s]\n", session_id());
+
   trace_begin();
   if (one_shot) {
     ewf(C_DIM, "[%s via %s | tools: bash%s]\n", model_id(), base,
@@ -590,6 +609,7 @@ int main(int argc, char **argv) {
     tty_cooked();
     g_foot.cancelled = rc == -2;
     footer_put(&g_foot);
+    if (!no_agent) agent_done();
     rc = rc == -2 ? 130 : (rc ? 1 : 0);
   } else {
     char *line = NULL;
@@ -661,6 +681,7 @@ int main(int argc, char **argv) {
 
   status_fini();
   hist_free();
+  if (!no_agent) agent_release();
   trace_close();
   curl_global_cleanup();
   return rc; /* 0 ok, 1 error, 130 interrupted (one-shot) */

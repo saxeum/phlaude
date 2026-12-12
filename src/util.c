@@ -5,6 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/random.h>
+#include <unistd.h>
 
 #include "util.h"
 
@@ -123,4 +127,66 @@ char *env_file_get(const char *path, const char *name) {
   free(line);
   fclose(f);
   return ret;
+}
+
+/* Fill buf[0,n) from the OS CSPRNG. Prefers getrandom(2); falls back to
+   /dev/urandom. Returns 0 on success, -1 when neither is available. */
+int rand_bytes(void *buf, size_t n) {
+  unsigned char *p = buf;
+  size_t got = 0;
+#ifdef SYS_getrandom
+  while (got < n) {
+    ssize_t r = getrandom(p + got, n - got, 0);
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      break; /* fall back to the file below */
+    }
+    got += (size_t)r;
+  }
+  if (got == n) return 0;
+#endif
+  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return got == n ? 0 : -1;
+  while (got < n) {
+    ssize_t r = read(fd, p + got, n - got);
+    if (r < 0) { if (errno == EINTR) continue; close(fd); return -1; }
+    if (r == 0) break;
+    got += (size_t)r;
+  }
+  close(fd);
+  return got == n ? 0 : -1;
+}
+
+const char *self_exe_path(void) {
+  static char path[4096];
+  static int done;
+  if (!done) {
+    done = 1;
+    ssize_t n = readlink("/proc/self/exe", path, sizeof path - 1);
+    if (n > 0) path[n] = 0;
+    else path[0] = 0;
+  }
+  return path;
+}
+
+int on_path(const char *name) {
+  if (!name || !*name) return 0;
+  const char *path = getenv("PATH");
+  if (!path) return 0;
+  size_t nl = strlen(name);
+  const char *p = path;
+  while (*p) {
+    const char *c = strchr(p, ':');
+    size_t len = c ? (size_t)(c - p) : strlen(p);
+    char full[4096];
+    if (len > 0 && len < sizeof full - nl - 2) {
+      memcpy(full, p, len);
+      full[len] = '/';
+      memcpy(full + len + 1, name, nl + 1);
+      if (access(full, X_OK) == 0) return 1;
+    }
+    if (!c) break;
+    p = c + 1;
+  }
+  return 0;
 }
