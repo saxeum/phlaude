@@ -25,6 +25,17 @@ char *xstrdup(const char *s);
 char *env_file_get(const char *path, const char *name);
 
 void die(const char *fmt, ...);
+
+/* Fill buf[0,n) with n bytes from the OS CSPRNG (getrandom, then
+   /dev/urandom). Returns 0 on success, -1 if no source is available. */
+int rand_bytes(void *buf, size_t n);
+
+/* Absolute path to this process's own executable (resolve /proc/self/exe
+   once), or "" when it cannot be determined. Static; do not free. */
+const char *self_exe_path(void);
+
+/* 1 when `name` is found as an executable file on $PATH. */
+int on_path(const char *name);
 double now_s(void);
 
 #endif

@@ -14,6 +14,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "../src/agent.h"
 #include "../src/api.h"
 #include "../src/backend.h"
 #include "../src/bash.h"
@@ -23,6 +24,8 @@
 #include "../src/herdr.h"
 #include "../src/json.h"
 #include "../src/panes.h"
+#include "../src/session.h"
+#include "../src/sha256.h"
 #include "../src/trace.h"
 #include "../src/tty.h"
 #include "../src/util.h"
@@ -944,9 +947,110 @@ static void test_herdr_args(void) {
   buf_free(&p);
 }
 
+
+static void test_sha256(void) {
+  char o[65];
+  sha256_hex("", 0, o);
+  CHECK_STR(o, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  sha256_hex("abc", 3, o);
+  CHECK_STR(o, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  /* a body long enough to need the second padding block */
+  const char *s = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+  sha256_hex(s, strlen(s), o);
+  CHECK_STR(o, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+  /* exactly 56 bytes: the length lands after a second block */
+  sha256_hex("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 56, o);
+  CHECK(strlen(o) == 64);
+}
+
+static void test_agent_b64(void) {
+  buf b = {0};
+  agent_b64(&b, "", 0);            CHECK_STR(b.p ? b.p : "", "");
+  b.n = 0; if (b.p) b.p[0] = 0;
+  agent_b64(&b, "f", 1);           CHECK_STR(b.p, "Zg==");
+  b.n = 0; if (b.p) b.p[0] = 0;
+  agent_b64(&b, "fo", 2);          CHECK_STR(b.p, "Zm8=");
+  b.n = 0; if (b.p) b.p[0] = 0;
+  agent_b64(&b, "foo", 3);         CHECK_STR(b.p, "Zm9v");
+  b.n = 0; if (b.p) b.p[0] = 0;
+  agent_b64(&b, "foobar", 6);      CHECK_STR(b.p, "Zm9vYmFy");
+  buf_free(&b);
+}
+
+static void test_agent_osc_status(void) {
+  buf o = {0};
+  agent_osc_status(&o, "working", NULL, NULL);
+  CHECK_STR(o.p, "\033]7501;state=working:app=phlaude\033\\");
+  o.n = 0; if (o.p) o.p[0] = 0;
+  /* a blocked report carries kind and a base64 message; control chars (a
+     newline here) become spaces, per the protocol */
+  agent_osc_status(&o, "blocked", "permission", "approve?\nyes");
+  CHECK(strncmp(o.p, "\033]7501;state=blocked:app=phlaude:kind=permission:msg=", 49) == 0);
+  /* base64("approve? yes") */
+  CHECK(strstr(o.p, "YXBwcm92ZT8geWVz") != NULL);
+  o.n = 0; if (o.p) o.p[0] = 0;
+  agent_osc_status(&o, "clear", NULL, NULL);
+  CHECK_STR(o.p, "\033]7501;state=clear:app=phlaude\033\\");
+  buf_free(&o);
+}
+
+static void test_agent_osc_resume(void) {
+  buf o = {0};
+  /* no token: the report is refused, nothing is written */
+  CHECK(agent_osc_resume(&o, "/usr/bin/chat", "abc", NULL, 1, 2) == -1);
+  CHECK(agent_osc_resume(&o, "/usr/bin/chat", "abc", "", 1, 2) == -1);
+  CHECK(agent_osc_resume(&o, "", "abc", "tok", 1, 2) == -1);
+  /* a built report ends with a 64-hex mac and carries the three argv fields */
+  o.n = 0; if (o.p) o.p[0] = 0;
+  int rc = agent_osc_resume(&o, "chat", "abcdef", "token123", 42, 1000);
+  CHECK(rc == 0);
+  CHECK(strncmp(o.p, "\033]7577;pid=42:time=1000:argv=", 29) == 0);
+  CHECK(strstr(o.p, "\033\\") != NULL);
+  CHECK(strstr(o.p, ":mac=") != NULL);
+  /* base64("chat"), base64("--resume"), base64("abcdef") */
+  CHECK(strstr(o.p, "Y2hhdA==,LS1yZXN1bWU=,YWJjZGVm") != NULL);
+  buf_free(&o);
+}
+
+static void test_session(void) {
+  /* path naming is pure */
+  char path[256];
+  session_path(path, sizeof path, "/tmp/sess", "deadbeef");
+  CHECK_STR(path, "/tmp/sess/deadbeef.json");
+
+  /* a supplied id is reused verbatim; a bad one is ignored (minted instead) */
+  setenv("CHAT_TRACE_DIR", "/tmp/chat-sess-test", 1);
+  session_open("0123456789abcdef0123456789abcdef");
+  CHECK_STR(session_id(), "0123456789abcdef0123456789abcdef");
+  CHECK(session_restored() == 1);
+  session_path(path, sizeof path, session_dir(), session_id());
+  FILE *f = fopen(path, "r");
+  CHECK(f != NULL);
+  if (f) {
+    char line[512];
+    CHECK(fgets(line, sizeof line, f) != NULL);
+    CHECK(strstr(line, "\"id\":\"0123456789abcdef0123456789abcdef\"") != NULL);
+    fclose(f);
+  }
+  remove(path);
+
+  /* a malformed id is refused: a fresh 32-hex id is minted */
+  session_open("not-a-uuid");
+  CHECK(strlen(session_id()) == 32);
+  CHECK(session_restored() == 0);
+  session_path(path, sizeof path, session_dir(), session_id());
+  remove(path);
+  unsetenv("CHAT_TRACE_DIR");
+}
+
 int main(void) {
   setlocale(LC_CTYPE, "C.UTF-8"); /* as chat's main() does; utf8_locale caches */
   test_buf();
+  test_sha256();
+  test_agent_b64();
+  test_agent_osc_status();
+  test_agent_osc_resume();
+  test_session();
   test_env_file();
   test_json_read();
   test_json_write();

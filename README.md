@@ -54,6 +54,8 @@ upstreams that serve it (or to empty for OpenRouter's auto-routing).
 | ---- | ---- |
 | `-q`, `--quiet` | no live thinking/tool echo |
 | `--panes` | reasoning and tool output in Herdr panes (see below) |
+| `--resume ID` | reuse a session id (also `$CHAT_SESSION_ID`) |
+| `--no-agent` | do not self-report to Herdr |
 | `--` | end of options; the rest is the prompt |
 
 ESC interrupts a turn and returns to the prompt; Up/Down walk earlier queries.
@@ -120,6 +122,29 @@ Type `/context` any time to see the budget bar, the last request's true cache
 hit and cost, and a what-if for compacting now. `/reset` clears history.
 `CONTEXT.md` has the full design and the measurements.
 
+
+## Reporting to Herdr as an agent
+
+Inside a Herdr pane, `chat` reports itself as an agent named `phlaude`, so it
+shows up in `herdr agent list` and the Agent sidebar with an `idle` /
+`working` / `blocked` state, and comes back in the same pane (same session)
+after a Herdr server restart.
+
+The report rides whichever Herdr wraps us (see `src/backend.c`):
+
+- **the Herdr CLI** shells out to `herdr pane report-agent` /
+  `report-agent-session` / `release-agent`, fire-and-forget in a detached
+  child so a report never stalls a turn;
+- **the native desktop app** writes the OSC 7501 program-status sequence (and,
+  when the terminal hands us a token, OSC 7577 with the resume command)
+  straight to the tty.
+
+It is best effort: outside Herdr it is a no-op, and a failed report is
+ignored. `session_open()` mints a session id per run (CSPRNG, 32 hex chars)
+and records it under `~/.chat/sessions/` so the resume command can reopen it.
+`--no-agent` turns the reporting off; a Herdr restart resumes the pane by
+running `chat --resume <id>` (the CLI needs `chat` on `PATH`, the app accepts
+this executable's absolute path).
 
 ## The herdr tool
 
@@ -250,6 +275,9 @@ make test-pty   # drive the real binary on a pty (Up/Down history, caret)
 | `src/bash.c` | the `bash` tool: run it, log it, hand back head and tail |
 | `src/herdr.c` | the `herdr` tool: split cmd into argv, execvp the backend |
 | `src/backend.c` | which Herdr wraps us: CLI, native desktop app, or none |
+| `src/agent.c` | self-report to Herdr: OSC 7501/7577, or `herdr pane report-agent` |
+| `src/session.c` | the session id: mint, validate, persist under `~/.chat/sessions` |
+| `src/sha256.c` | SHA-256, for the OSC 7577 resume-report MAC |
 | `src/ctx.c` | context eviction under a token budget |
 | `src/ui.c`, `src/tty.c` | footer, prompt, history, line editor, styling |
 | `src/panes.c` | the Herdr pane view |
