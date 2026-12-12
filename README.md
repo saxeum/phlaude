@@ -56,6 +56,8 @@ upstreams that serve it (or to empty for OpenRouter's auto-routing).
 | `--panes` | reasoning and tool output in Herdr panes (see below) |
 | `--resume ID` | reuse a session id (also `$CHAT_SESSION_ID`) |
 | `--no-agent` | do not self-report to Herdr |
+| `-v`, `--dump` | print the request head (system prompt, tools) and exit |
+| `-n N` | with `-v`: messages to show (default 3) |
 | `--` | end of options; the rest is the prompt |
 
 ESC interrupts a turn and returns to the prompt; Up/Down walk earlier queries.
@@ -92,6 +94,30 @@ Speed here is mostly about *not doing work*, not about doing it in C.
   `CH%`, and dollars are all read from the response, via `src/api.c` and
   written to `~/.chat/sessions/*.jsonl` (`$CHAT_TRACE_DIR`) so a session can be
   replayed.
+
+## Inspecting the request (`-v`, `/head`)
+
+`chat -v` prints the exact prefix the model is sent — the model id, the
+provider pin, the system prompt and the opening exchange — followed by the tool
+schema, then exits without sending anything or needing a key. It is
+pretty-printed JSON, so it pipes straight to `jq`:
+
+```bash
+chat -v | jq -r '.messages[0].content'      # the system prompt alone
+chat -v -n 5 | less                          # cap the messages shown (default 3)
+```
+
+`/head` prints the same thing from inside a session, when the GET to the head
+of the live conversation is what you want. The messages are capped at `-n N`
+(default 3: the system prompt plus the first full user/assistant exchange); the
+tool schema always prints in full. Nothing is sent, no session is opened, and
+no agent is reported.
+
+The dump is built from the same serializer as the wire request (`api.c`'s
+`msg_json`/`request_prologue`, shared by `stream_request` and `request_dump`),
+so what `-v` shows is byte-for-byte what would go on the wire — the check you
+want when the thing under the microscope is the exact system prompt, the tool
+definitions, or (once they land) the skills folded into the prefix.
 
 ## How context control works
 

@@ -13,6 +13,9 @@ void jdec(buf *o, const char *s, size_t n);
 /* Escape s for use inside a JSON string literal. */
 void json_escape(buf *o, const char *s, size_t n);
 
+/* Re-indent the compact JSON we emit, for human-readable dumps (-v). */
+void jpretty(buf *o, const char *s, size_t n);
+
 /* Value text after "key": with whitespace skipped (still escaped for strings).
    NULL when the key is absent. */
 const char *jkey(const char *j, const char *pat);

@@ -142,3 +142,47 @@ void json_escape(buf *o, const char *s, size_t n) {
     }
   }
 }
+
+/* Re-indent JSON into o. The input is the one shape we emit (compact, no
+   whitespace inside strings beyond normal escapes), so this only needs a
+   token-level walk: track string state, push a newline and indent after an
+   opening brace/bracket or a comma, and before the matching close. */
+void jpretty(buf *o, const char *s, size_t n) {
+  int depth = 0, instr = 0, esc = 0;
+  const char *e = s + n;
+  for (const char *p = s; p < e; p++) {
+    char c = *p;
+    if (instr) {
+      buf_addc(o, c);
+      if (esc) esc = 0;
+      else if (c == '\\') esc = 1;
+      else if (c == '"') instr = 0;
+      continue;
+    }
+    switch (c) {
+      case '"': instr = 1; buf_addc(o, c); break;
+      case '{': case '[':
+        depth++;
+        buf_addc(o, c);
+        buf_addc(o, '\n');
+        for (int i = 0; i < depth; i++) buf_adds(o, "  ");
+        break;
+      case '}': case ']':
+        depth--;
+        buf_addc(o, '\n');
+        for (int i = 0; i < depth; i++) buf_adds(o, "  ");
+        buf_addc(o, c);
+        break;
+      case ',':
+        buf_addc(o, c);
+        buf_addc(o, '\n');
+        for (int i = 0; i < depth; i++) buf_adds(o, "  ");
+        break;
+      case ':':
+        buf_adds(o, ": ");
+        break;
+      default:
+        buf_addc(o, c);
+    }
+  }
+}

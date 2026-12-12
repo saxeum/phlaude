@@ -633,6 +633,70 @@ static void test_tool_schema(void) {
   backend_force(BK_NONE); /* leave a deterministic default for later tests */
 }
 
+/* jpretty: compact input indents, strings are never touched (so a brace or a
+   comma inside the system prompt cannot break the walk). */
+static void test_jpretty(void) {
+    buf o = {0};
+    jpretty(&o, "{\"a\":1,\"b\":[2,3]}", strlen("{\"a\":1,\"b\":[2,3]}"));
+    CHECK_STR(o.p, "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}");
+    buf_free(&o);
+
+    /* a comma and a brace inside a string survive verbatim */
+    buf s2 = {0};
+    const char *in = "{\"role\":\"system\",\"content\":\"a,}b\"}";
+    jpretty(&s2, in, strlen(in));
+    CHECK(strstr(s2.p, "\"a,}b\"") != NULL);
+    buf_free(&s2);
+}
+
+/* -v: the dump is valid JSON whose messages honor the cap, contains the system
+   prompt first, and appends the tool catalog. Captured through a tmpfile, so
+   no terminal or socket is involved. */
+static void test_request_dump(void) {
+    backend_force(BK_CLI);
+    Msg *m = calloc(4, sizeof *m);
+    int n = 0;
+    m[n].role = xstrdup("system");
+    m[n].content = xstrdup("SYS, with a } brace");
+    n++;
+    m[n].role = xstrdup("user");
+    m[n].content = xstrdup("hello");
+    n++;
+    m[n].role = xstrdup("assistant");
+    m[n].content = xstrdup("hi");
+    n++;
+
+    FILE *f = tmpfile();
+    CHECK(f != NULL);
+    request_dump(m, n, 2, f); /* system + one message */
+
+    rewind(f);
+    buf got = {0};
+    char chunk[4096];
+    size_t r;
+    while ((r = fread(chunk, 1, sizeof chunk, f)) > 0) buf_add(&got, chunk, r);
+    fclose(f);
+
+    CHECK(got.p && got.p[0] == '{');
+    CHECK(strstr(got.p, "\"role\": \"system\"") != NULL);
+    CHECK(strstr(got.p, "\"SYS, with a } brace\"") != NULL);
+    CHECK(strstr(got.p, "\"content\": \"hello\"") != NULL);
+    /* the cap dropped the third message */
+    CHECK(strstr(got.p, "\"content\": \"hi\"") == NULL);
+    /* the tools array follows, and both tools are present */
+    CHECK(strstr(got.p, "tools:") != NULL);
+    CHECK(strstr(got.p, "\"name\": \"bash\"") != NULL);
+    CHECK(strstr(got.p, "\"name\": \"herdr\"") != NULL);
+
+    for (int i = 0; i < n; i++) {
+        free(m[i].role);
+        free(m[i].content);
+    }
+    free(m);
+    buf_free(&got);
+    backend_force(BK_NONE);
+}
+
 /* The brave helper, offline: BRAVE_FIXTURE makes it shape a saved response
    instead of calling the API, so the field extraction and markup stripping are
    pinned without a key or a socket. Runs from the repo root (make test). */
