@@ -123,6 +123,30 @@ hit and cost, and a what-if for compacting now. `/reset` clears history.
 `CONTEXT.md` has the full design and the measurements.
 
 
+## Project instructions (`AGENTS.md`)
+
+At startup chat folds the `AGENTS.md` files that apply to the working
+directory into the pinned system prompt, the way other coding agents do, so
+repo conventions do not have to be repeated in every prompt.
+
+- **What is read.** `~/.config/phlaude/AGENTS.md` (global, if present) first,
+  then `AGENTS.md` in each directory from the repository root down to the
+  working directory. Globals read first, most specific rules last. In any
+  directory, `AGENTS.override.md` wins over `AGENTS.md`.
+- **Once, and pinned.** The files are read once at startup and appended to
+  `g_msgs[0]`, so the system message stays byte-identical for the session and
+  the prompt cache still hits. Long sessions pay for the instructions once,
+  across the cached prefix.
+- **Bounded.** The combined text is capped (`$CHAT_AGENTS_MAX` bytes, default
+  **32 KB**); nothing past the cap is appended. `$CHAT_NO_AGENTS=1` disables
+  the whole thing and is handy for a reproducible baseline.
+- **Visible.** A one-line `[N project instruction files loaded]` notice prints
+  when files are folded in (suppressed by `-q`).
+
+The discovery and budget logic live in `src/context.c`, covered by
+`tests/test.c` (`test_context_find`, `test_context_append`).
+
+
 ## Reporting to Herdr as an agent
 
 Inside a Herdr pane, `chat` reports itself as an agent named `phlaude`, so it
