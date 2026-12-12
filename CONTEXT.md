@@ -192,7 +192,7 @@ default **auto-routing**.
 OpenRouter serves `deepseek/deepseek-v4.1-flash` from **33 upstream
 providers** (DeepInfra, Fireworks, Wafer, Together, ...; no native DeepSeek
 endpoint). Prompt caching is **per-backend**: the cache only hits when the
-*same* provider handles consecutive requests. phlaude sent no `provider`
+*same* provider handles consecutive requests. Chat sent no `provider`
 object, so OpenRouter load-balanced across backends and the cache missed.
 
 Measured, same long prompt (`cached_tokens` from the response):

@@ -1,4 +1,4 @@
-# phlaude
+# phlaude-code
 
 A CLI chat agent in C. One model via OpenRouter, one tool (bash),
 streaming SSE, an evicting context window, and a keyboard-first terminal UI.
