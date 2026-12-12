@@ -13,12 +13,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <limits.h>
+#include <sys/stat.h>
 
 #include "../src/agent.h"
 #include "../src/api.h"
 #include "../src/backend.h"
 #include "../src/bash.h"
 #include "../src/caps.h"
+#include "../src/context.h"
 #include "../src/ctx.h"
 #include "../src/git.h"
 #include "../src/herdr.h"
@@ -1107,6 +1110,93 @@ static void test_session(void) {
   unsetenv("CHAT_TRACE_DIR");
 }
 
+
+static void test_context_find(void) {
+  char dir[] = "/tmp/chat-ctx-XXXXXX";
+  CHECK(mkdtemp(dir) != NULL);
+
+  CHECK(context_find_file(dir) == NULL); /* nothing there yet */
+
+  char plain[PATH_MAX], over[PATH_MAX];
+  snprintf(plain, sizeof plain, "%s/AGENTS.md", dir);
+  snprintf(over, sizeof over, "%s/AGENTS.override.md", dir);
+  FILE *f = fopen(plain, "w");
+  fprintf(f, "plain rules\n");
+  fclose(f);
+  char *v = context_find_file(dir);
+  CHECK_STR(v, plain); /* plain wins when no override */
+  free(v);
+
+  f = fopen(over, "w");
+  fprintf(f, "override rules\n");
+  fclose(f);
+  v = context_find_file(dir);
+  CHECK_STR(v, over); /* override wins over plain */
+  free(v);
+
+  remove(plain);
+  remove(over);
+  rmdir(dir);
+}
+
+static void test_context_append(void) {
+  char root[] = "/tmp/chat-ctx-XXXXXX";
+  CHECK(mkdtemp(root) != NULL);
+  char sub[PATH_MAX], rfile[PATH_MAX], sfile[PATH_MAX], home[PATH_MAX],
+      gfile[PATH_MAX], gdir[PATH_MAX];
+  snprintf(sub, sizeof sub, "%s/pkg", root);
+  snprintf(rfile, sizeof rfile, "%s/AGENTS.md", root);
+  snprintf(sfile, sizeof sfile, "%s/AGENTS.md", sub);
+  char hcfg[PATH_MAX];
+  snprintf(home, sizeof home, "%s/home", root);
+  snprintf(hcfg, sizeof hcfg, "%s/.config", home);
+  snprintf(gdir, sizeof gdir, "%s/.config/phlaude", home);
+  snprintf(gfile, sizeof gfile, "%s/AGENTS.md", gdir);
+  CHECK(mkdir(sub, 0700) == 0);
+  CHECK(mkdir(home, 0700) == 0);
+  CHECK(mkdir(hcfg, 0700) == 0);
+  CHECK(mkdir(gdir, 0700) == 0);
+
+  FILE *f = fopen(rfile, "w");
+  fprintf(f, "ROOT-RULE\n");
+  fclose(f);
+  f = fopen(sfile, "w");
+  fprintf(f, "SUBDIR-RULE\n");
+  fclose(f);
+  f = fopen(gfile, "w");
+  fprintf(f, "GLOBAL-RULE\n");
+  fclose(f);
+
+  unsetenv("CHAT_NO_AGENTS");
+  buf b = {0};
+  int n = context_append(&b, sub, home);
+  CHECK(n == 3); /* global + repo root + subdir */
+  CHECK(b.p != NULL);
+  const char *g = strstr(b.p, "GLOBAL-RULE");
+  const char *r = strstr(b.p, "ROOT-RULE");
+  const char *s = strstr(b.p, "SUBDIR-RULE");
+  CHECK(g && r && s && g < r && r < s); /* global first, specific last */
+  CHECK(strstr(b.p, "Project instructions"));
+  buf_free(&b);
+
+  setenv("CHAT_NO_AGENTS", "1", 1);
+  buf c = {0};
+  CHECK(context_append(&c, sub, home) == 0);
+  CHECK(c.p == NULL);
+  buf_free(&c);
+  unsetenv("CHAT_NO_AGENTS");
+
+  setenv("CHAT_AGENTS_MAX", "4", 1);
+  buf d = {0};
+  context_append(&d, sub, home);
+  CHECK(d.n <= 4 + 128); /* headers, but content bytes are capped */
+  buf_free(&d);
+  unsetenv("CHAT_AGENTS_MAX");
+
+  remove(rfile); remove(sfile); remove(gfile);
+  rmdir(gdir); rmdir(hcfg); rmdir(home); rmdir(sub); rmdir(root);
+}
+
 int main(void) {
   setlocale(LC_CTYPE, "C.UTF-8"); /* as chat's main() does; utf8_locale caches */
   test_buf();
@@ -1116,6 +1206,8 @@ int main(void) {
   test_agent_osc_resume();
   test_session();
   test_env_file();
+  test_context_find();
+  test_context_append();
   test_json_read();
   test_json_write();
   test_sse_tool_calls();
