@@ -1,7 +1,7 @@
 /* chat.c -- a CLI chat agent with two tools and no permission checks.
  *
- * One model (deepseek/deepseek-v4.1-flash on OpenRouter), two tools
- * (bash and herdr).
+ * One model (deepseek/deepseek-v4.1-flash on OpenRouter), two tools:
+ * bash, plus herdr when a Herdr (CLI or native app) wraps this agent.
  * This file is the program: CLI, the conversation, the turn loop, and the
  * session. Everything else is a module with one job:
  *
@@ -12,6 +12,7 @@
  *   src/api.c    wire types, request building, SSE parsing, usage and cost
  *   src/bash.c   the bash tool: run it, log it, hand back head and tail
  *   src/herdr.c  the herdr tool: drive panes and agents (argv, no shell)
+ *   src/backend.c  detect the wrapping Herdr: CLI, native app, or none
  *   tools/brave  web search helper the bash tool can call by name
  *   src/panes.c  experimental Herdr pane view (--panes)
  *
@@ -41,6 +42,7 @@
 #include <curl/curl.h>
 
 #include "src/api.h"
+#include "src/backend.h"
 #include "src/bash.h"
 #include "src/herdr.h"
 #include "src/ctx.h"
@@ -170,7 +172,7 @@ static int run_tool_turn(Msg *m) {
       }
       buf_free(&cmd);
       fflush(stderr);
-      if (is_herdr ? run_herdr(h.argv, h.async_ms, logpath, &result)
+      if (is_herdr ? run_herdr(backend(), h.argv, h.async_ms, logpath, &result)
                    : run_bash(a.command, a.async_ms, logpath, &result))
         interrupted = 1;
     }
@@ -525,17 +527,41 @@ int main(int argc, char **argv) {
     struct tm tm;
     localtime_r(&t, &tm);
     strftime(date, sizeof date, "%Y-%m-%d", &tm);
+    /* The tools clause follows the backend: the desktop app and the CLI
+       present the same `herdr` tool over different programs, and with no
+       Herdr around only bash is advertised. Fixed for the session, so the
+       cached system prefix is stable. */
+    char toolline[600];
+    switch (backend()) {
+      case BK_NATIVE:
+        snprintf(toolline, sizeof toolline,
+                 "You have two tools: `bash` (a shell) and `herdr` (the Herdr "
+                 "desktop app around you: herdr-app window commands and "
+                 "herdr-core terminals). Reach for `herdr` whenever the task "
+                 "involves spaces, tabs, panes, terminals or agents in the "
+                 "app -- and prefer it over shelling out to `herdr-app` or "
+                 "`hc` through `bash`.");
+        break;
+      case BK_CLI:
+        snprintf(toolline, sizeof toolline,
+                 "You have two tools: `bash` (a shell) and `herdr` (the Herdr "
+                 "terminal workspace manager). Reach for `herdr` whenever the "
+                 "task involves panes, agents, tabs or workspaces in a running "
+                 "Herdr session -- and prefer it over shelling out to the "
+                 "`herdr` CLI through `bash`.");
+        break;
+      default:
+        snprintf(toolline, sizeof toolline, "You have one tool: `bash` (a shell).");
+        break;
+    }
     snprintf(sys, sizeof sys,
-             "You are a command-line coding agent. You have two tools: "
-             "`bash` (a shell) and `herdr` (the Herdr terminal workspace "
-             "manager). Commands you send run immediately as the current user "
-             "with no permission checks, so choose them yourself and never ask "
-             "the user to run anything. Prefer reading files and running "
-             "commands over guessing. Reach for `herdr` whenever the task "
-             "involves panes, agents, tabs or workspaces in a running Herdr "
-             "session -- and prefer it over shelling out to the `herdr` CLI "
-             "through `bash`. Keep your prose terse; the human reads it in a "
-             "terminal.%s Working directory: %s. OS: Linux. Date: %s.",
+             "You are a command-line coding agent. %s Commands you send run "
+             "immediately as the current user with no permission checks, so "
+             "choose them yourself and never ask the user to run anything. "
+             "Prefer reading files and running commands over guessing. Keep "
+             "your prose terse; the human reads it in a terminal.%s Working "
+             "directory: %s. OS: Linux. Date: %s.",
+             toolline,
              have_search
                  ? " A `brave \"query\"` helper is on PATH for web search: it "
                    "prints one block per hit (title, url, snippet). Use it for "
@@ -552,7 +578,8 @@ int main(int argc, char **argv) {
 
   trace_begin();
   if (one_shot) {
-    ewf(C_DIM, "[%s via %s | tools: bash, herdr]\n", model_id(), base);
+    ewf(C_DIM, "[%s via %s | tools: bash%s]\n", model_id(), base,
+        backend() != BK_NONE ? ", herdr" : "");
     g_turn = 1;
     Msg *m = push_msg("user");
     m->content = prompt.p;

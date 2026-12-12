@@ -15,6 +15,7 @@
 #include <unistd.h>
 
 #include "../src/api.h"
+#include "../src/backend.h"
 #include "../src/bash.h"
 #include "../src/caps.h"
 #include "../src/ctx.h"
@@ -599,8 +600,10 @@ static void test_tool_schema(void) {
   CHECK(depth == 0);
   buf_free(&p);
 
-  /* the request advertises both tools, in one well-formed array */
+  /* the catalog tracks the backend. Force each one: the tool list is fixed
+     for the session, so the environment at build time must not decide this. */
   buf cat = {0};
+  backend_force(BK_CLI);
   tools_json(&cat);
   CHECK(cat.p && cat.p[0] == '[');
   CHECK(strstr(cat.p, "\"name\":\"bash\"") != NULL);
@@ -613,6 +616,15 @@ static void test_tool_schema(void) {
   }
   CHECK(cb == 0 && cd == 0);
   buf_free(&cat);
+
+  /* with no Herdr around, bash alone is advertised */
+  buf only = {0};
+  backend_force(BK_NONE);
+  tools_json(&only);
+  CHECK(strstr(only.p, "\"name\":\"bash\"") != NULL);
+  CHECK(strstr(only.p, "\"name\":\"herdr\"") == NULL);
+  buf_free(&only);
+  backend_force(BK_NONE); /* leave a deterministic default for later tests */
 }
 
 /* The brave helper, offline: BRAVE_FIXTURE makes it shape a saved response
@@ -801,6 +813,86 @@ static void test_split_argv(void) {
   argv_free(v);
 }
 
+/* The backend sniff: the CLI stamps HERDR_ENV/HERDR_PANE_ID, the desktop app
+   stamps HC_TERMINAL_ID/HC_TERMINAL_SOCKET. Set/clear around each case; the
+   process has no Herdr vars by default under `make test`. */
+static void test_backend_env(void) {
+  unsetenv("HERDR_ENV"); unsetenv("HERDR_PANE_ID");
+  unsetenv("HC_TERMINAL_ID"); unsetenv("HC_TERMINAL_SOCKET");
+  CHECK(backend_from_env() == BK_NONE);
+
+  setenv("HERDR_ENV", "1", 1);
+  CHECK(backend_from_env() == BK_CLI);
+  unsetenv("HERDR_ENV");
+
+  setenv("HERDR_PANE_ID", "w1:p2", 1); /* belt-and-braces CLI signal */
+  CHECK(backend_from_env() == BK_CLI);
+  unsetenv("HERDR_PANE_ID");
+
+  setenv("HC_TERMINAL_ID", "t3j", 1);
+  CHECK(backend_from_env() == BK_NATIVE);
+  unsetenv("HC_TERMINAL_ID");
+
+  setenv("HC_TERMINAL_SOCKET", "/run/user/1000/herdr-core/default.sock", 1);
+  CHECK(backend_from_env() == BK_NATIVE);
+  unsetenv("HC_TERMINAL_SOCKET");
+
+  /* a "0" HERDR_ENV is not "inside" */
+  setenv("HERDR_ENV", "0", 1);
+  CHECK(backend_from_env() == BK_NONE);
+  unsetenv("HERDR_ENV");
+
+  /* force wins over the environment */
+  backend_force(BK_CLI);
+  setenv("HC_TERMINAL_ID", "t3j", 1);
+  CHECK(backend() == BK_CLI); /* forced, not native */
+  backend_force(BK_NONE);
+  CHECK(backend() == BK_NONE);
+  unsetenv("HC_TERMINAL_ID");
+  backend_force(BK_NONE); /* keep the rest of the suite deterministic */
+}
+
+/* Program routing: the same `herdr` tool call becomes `herdr` (CLI),
+   `herdr-app do ...` (an app command) or `hc ...` (a core command). */
+static void test_herdr_program(void) {
+  HerdrArgs a;
+
+  /* app command -> herdr-app do <cmd> */
+  CHECK(parse_herdr_args("{\"command\":\"space.new --name api\",\"description\":\"d\"}", &a));
+  char **p = herdr_program_argv(BK_NATIVE, a.argv);
+  CHECK_STR(p[0], "herdr-app");
+  CHECK_STR(p[1], "do");
+  CHECK_STR(p[2], "space.new");
+  CHECK_STR(p[3], "--name");
+  CHECK_STR(p[4], "api");
+  CHECK(p[5] == NULL);
+  argv_free(p);
+  /* the original is left intact for the caller */
+  CHECK_STR(a.argv[0], "herdr"); CHECK_STR(a.argv[1], "space.new");
+  herdr_args_free(&a);
+
+  /* core command -> hc <cmd> (no "do") */
+  CHECK(parse_herdr_args("{\"command\":\"send t3j \\\"hi\\\"\",\"description\":\"d\"}", &a));
+  p = herdr_program_argv(BK_NATIVE, a.argv);
+  CHECK_STR(p[0], "hc");
+  CHECK_STR(p[1], "send");
+  CHECK_STR(p[2], "t3j");
+  CHECK_STR(p[3], "hi");
+  CHECK(p[4] == NULL);
+  argv_free(p);
+  herdr_args_free(&a);
+
+  /* CLI backend is unchanged: herdr <cmd> */
+  CHECK(parse_herdr_args("{\"command\":\"pane list\",\"description\":\"d\"}", &a));
+  p = herdr_program_argv(BK_CLI, a.argv);
+  CHECK_STR(p[0], "herdr");
+  CHECK_STR(p[1], "pane");
+  CHECK_STR(p[2], "list");
+  CHECK(p[3] == NULL);
+  argv_free(p);
+  herdr_args_free(&a);
+}
+
 static void test_herdr_args(void) {
   HerdrArgs a;
   /* a plain subcommand keeps its shape, with "herdr" prepended */
@@ -841,11 +933,12 @@ static void test_herdr_args(void) {
   CHECK(parse_herdr_args("{\"description\":\"no cmd\"}", &a) == 0);
   herdr_args_free(&a);
 
-  /* the schema says what the tool is for */
-  CHECK(strstr(herdr_tool_desc(), "Herdr") != NULL);
-  CHECK(strstr(herdr_tool_desc(), "pane") != NULL);
+  /* the schema says what the tool is for, per backend */
+  CHECK(strstr(herdr_tool_desc_b(BK_CLI), "Herdr") != NULL);
+  CHECK(strstr(herdr_tool_desc_b(BK_CLI), "pane") != NULL);
+  CHECK(strstr(herdr_tool_desc_b(BK_NATIVE), "desktop app") != NULL);
   buf p = {0};
-  herdr_tool_params(&p);
+  herdr_tool_params_b(&p, BK_CLI);
   CHECK(p.p && strstr(p.p, "\"command\"") != NULL);
   CHECK(strstr(p.p, "\"required\":[\"command\",\"description\"]") != NULL);
   buf_free(&p);
@@ -862,6 +955,8 @@ int main(void) {
   test_ansi();
   test_bash_args();
   test_split_argv();
+  test_backend_env();
+  test_herdr_program();
   test_herdr_args();
   test_log_summary();
   test_cap_result();
